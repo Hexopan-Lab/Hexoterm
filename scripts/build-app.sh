@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Builds dist/Hexoterm.app (release, ad-hoc signed unless SIGN_IDENTITY is set).
+# ARCHS picks the CPU types, e.g. ARCHS="arm64", ARCHS="x86_64" or ARCHS="arm64 x86_64" for a universal app.
+# Without it the app is built for this Mac.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,12 +12,24 @@ SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 OUTPUT_DIR="${OUTPUT_DIR:-dist}"
 APP="$OUTPUT_DIR/Hexoterm.app"
 
-swift build -c "$CONFIGURATION" --product Hexoterm
-BIN_DIR="$(swift build -c "$CONFIGURATION" --show-bin-path)"
+# One build per CPU type (a plain cross-compile each), joined with lipo when there is more than one.
+# Every build lands in the same folder, so each result is copied aside before the next one starts.
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+binaries=()
+for arch in ${ARCHS:-$(uname -m)}; do
+  swift build -c "$CONFIGURATION" --triple "$arch-apple-macosx14.0" --product Hexoterm
+  cp "$(swift build -c "$CONFIGURATION" --triple "$arch-apple-macosx14.0" --show-bin-path)/Hexoterm" "$WORK/Hexoterm-$arch"
+  binaries+=("$WORK/Hexoterm-$arch")
+done
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN_DIR/Hexoterm" "$APP/Contents/MacOS/Hexoterm"
+if [[ ${#binaries[@]} -eq 1 ]]; then
+  cp "${binaries[0]}" "$APP/Contents/MacOS/Hexoterm"
+else
+  lipo -create "${binaries[@]}" -output "$APP/Contents/MacOS/Hexoterm"
+fi
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD_NUMBER/" Resources/Bundle/Info.plist > "$APP/Contents/Info.plist"
 cp -R Resources/Fonts "$APP/Contents/Resources/Fonts"
 cp Assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"

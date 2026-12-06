@@ -32,6 +32,10 @@ Black glass by default: a plain black terminal you can make see-through and blur
 
 ## Install
 
+**Download.** Grab a `.dmg` from the [Releases](https://github.com/Hexopan-Lab/Hexoterm/releases) page: `arm64` for Apple silicon, `x86_64` for Intel Macs, or `universal` for both. Drag Hexoterm to Applications. The app is not notarized yet, so the first time, right-click it and choose Open.
+
+**Build it yourself.**
+
 Requires macOS 14 or later on Apple silicon, and Swift 6.2+ (Xcode or the Command Line Tools).
 
 ```sh
@@ -41,7 +45,9 @@ scripts/build-app.sh      # creates dist/Hexoterm.app
 open dist/Hexoterm.app
 ```
 
-The app is ad-hoc signed, so on first launch macOS may ask you to confirm it (right-click → Open). Set `SIGN_IDENTITY` to sign with your own Developer ID. `swift run Hexoterm` also works for development.
+The app is ad-hoc signed, so on first launch macOS may ask you to confirm it (right-click → Open). Set `SIGN_IDENTITY` to sign with your own Developer ID. Use `ARCHS="x86_64"` (or `"arm64 x86_64"` for a universal app) to pick CPU types, and `scripts/make-dmg.sh` to pack a `.dmg`. `swift run Hexoterm` also works for development.
+
+Pushing a tag such as `v2.0.0` runs the GitHub Actions workflow that builds and publishes all three DMGs.
 
 ## Shortcuts
 
