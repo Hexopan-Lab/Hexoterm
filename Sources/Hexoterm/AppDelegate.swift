@@ -1,0 +1,281 @@
+import AppKit
+import HexotermKit
+import SwiftTerm
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+    private var store: WorkspaceStore!
+    private var controller: MainWindowController!
+    private var settings: SettingsWindowController?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        store = WorkspaceStore()
+        controller = MainWindowController(store: store)
+        AppIcons.apply()
+        NSApp.mainMenu = buildMenu()
+        if ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT"] != nil {
+            // Diagnostics: come forward briefly, then hand the keyboard straight back.
+            controller.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            Task {
+                try? await Task.sleep(for: .milliseconds(250))
+                NSApp.deactivate()
+            }
+        } else {
+            controller.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        controller.focusActivePane()
+        store.startSampling()
+        // Shift+Tab walks through the tabs of the project. It is only taken when there is another tab to go to and a terminal
+        // has the keyboard, so with a single tab Shift+Tab still reaches the agent (Claude Code uses it to change mode).
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.keyCode == 48, store.shiftTabSwitchesTabs,
+                  event.modifierFlags.intersection([.command, .shift, .option, .control]) == .shift,
+                  event.window === controller.window,
+                  (store.activeProject?.tabs.count ?? 0) > 1,
+                  controller.window?.firstResponder === store.activePane?.terminal else { return event }
+            store.selectTab(offset: 1)
+            return nil
+        }
+        runDiagnosticsIfRequested()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        controller?.window?.isVisible != true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        controller.showWindow(nil)
+        return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        controller?.focusActivePane()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let busy = store.allPanes.count { $0.status != .shell }
+        if busy > 0, ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT"] == nil {
+            let message = "\(busy) terminal\(busy == 1 ? " is" : "s are") still running something. Agents can be picked back up next launch."
+            guard Prompt.confirm(title: "Quit Hexoterm?", message: message, action: "Quit") else { return .terminateCancel }
+        }
+        return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store.shutDown()
+    }
+
+    func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        for path in filenames {
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue {
+                store.addProject(path: path)
+            }
+        }
+        sender.reply(toOpenOrPrint: .success)
+    }
+
+    /// HEXOTERM_SNAPSHOT=/path.png renders the window and prints hit-test results, then quits.
+    private func runDiagnosticsIfRequested() {
+        guard let path = ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT"] else { return }
+        Task {
+            let delay = ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_DELAY"].flatMap(Double.init) ?? 3
+            try? await Task.sleep(for: .seconds(delay))
+            for step in (ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_SCRIPT"] ?? "").split(separator: ",") {
+                switch step {
+                case "split-right": store.split(.horizontal)
+                case "split-down": store.split(.vertical)
+                case "new-tab": store.newTab()
+                case "close-pane": store.activePane.map(store.closePane)
+                case "zoom": store.toggleZoom()
+                case "left": store.focusNeighbor(.left)
+                case "up": store.focusNeighbor(.up)
+                case "next-project": store.selectProject(offset: 1)
+                case "prev-project": store.selectProject(offset: -1)
+                case "prev-tab": store.selectTab(offset: -1)
+                case "hide-sidebar": controller.toggleSidebar()
+                case "add-projects":
+                    // Diagnostics: add the folders listed in HEXOTERM_SNAPSHOT_PROJECTS (colon separated).
+                    (ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_PROJECTS"] ?? "").split(separator: ":").forEach { store.addProject(path: String($0)) }
+                case _ where step.hasPrefix("project-"):
+                    if let number = Int(step.dropFirst(8)) { store.selectProject(at: number - 1) }
+                case "opacity-solid": store.setTransparency(0)
+                case _ where step.hasPrefix("run-"):
+                    // Diagnostics: start a stand-in agent from HEXOTERM_SNAPSHOT_BIN in the active pane.
+                    let bin = ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_BIN"] ?? "."
+                    store.activePane?.terminal.send(txt: "clear; " + bin + "/" + step.dropFirst(4) + "\r")
+                case "exit": store.activePane?.terminal.send(txt: "exit\r")
+                default: print("unknown step:", step)
+                }
+                try? await Task.sleep(for: .milliseconds(700))
+                print(step, "->", "tabs:", store.activeProject?.tabs.count ?? 0, "panes:", store.activeTab?.panes.count ?? 0, "active:", store.activeTab.flatMap { tab in tab.tree.leaves.firstIndex(of: tab.activePane) } ?? -1, "firstResponderIsActive:", controller.window?.firstResponder === store.activePane?.terminal)
+            }
+            if let settingsPath = ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_SETTINGS"] {
+                showSettings()
+                try? await Task.sleep(for: .milliseconds(1200))
+                MainWindowController.writeSnapshot(of: settings?.window, to: settingsPath)
+                settings?.close()
+            }
+            if ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_PALETTE"] != nil {
+                controller.showPalette()
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+            controller.writeSnapshot(to: path)
+            let sidebar = store.sidebarHidden ? 0 : CGFloat(store.sidebarWidth)
+            print("hit tab:", controller.hitDescription(x: sidebar + 60, y: 19))
+            print("hit add:", controller.hitDescription(x: sidebar + 9 + 224 * CGFloat(store.activeProject?.tabs.count ?? 0) + 14, y: 19))
+            print("hit row:", controller.hitDescription(x: 60, y: 130))
+            print("hit terminal:", controller.hitDescription(x: sidebar + 200, y: 300))
+            print("status:", store.allPanes.map { "\($0.foregroundName ?? "-"):\($0.status.rawValue)" }, "badge:", NSApp.dockTile.badgeLabel ?? "none")
+            print("font:", store.font.fontName, store.font.pointSize, "smoothing:", store.fontSmoothing)
+            print("panes:", store.allPanes.count, "metal:", store.allPanes.map(\.terminal.isUsingMetalRenderer))
+            NSApp.terminate(nil)
+        }
+    }
+
+    // MARK: Menu
+
+    private func buildMenu() -> NSMenu {
+        let main = NSMenu()
+
+        func submenu(_ title: String, _ build: (NSMenu) -> Void) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title)
+            build(menu)
+            item.submenu = menu
+            main.addItem(item)
+        }
+
+        @discardableResult
+        func add(_ menu: NSMenu, _ title: String, _ action: Selector?, _ key: String = "", _ modifiers: NSEvent.ModifierFlags = .command, tag: Int = 0) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            item.tag = tag
+            menu.addItem(item)
+            return item
+        }
+
+        func arrow(_ key: Int) -> String { String(UnicodeScalar(UInt16(key)).map(Character.init) ?? " ") }
+        let left = arrow(NSLeftArrowFunctionKey), right = arrow(NSRightArrowFunctionKey)
+        let up = arrow(NSUpArrowFunctionKey), down = arrow(NSDownArrowFunctionKey)
+
+        submenu("Hexoterm") { menu in
+            add(menu, "About Hexoterm", #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+            menu.addItem(.separator())
+            add(menu, "Settings…", #selector(showSettings), ",")
+            menu.addItem(.separator())
+            add(menu, "Hide Hexoterm", #selector(NSApplication.hide(_:)), "h")
+            add(menu, "Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option])
+            menu.addItem(.separator())
+            add(menu, "Quit Hexoterm", #selector(NSApplication.terminate(_:)), "q")
+        }
+        submenu("Shell") { menu in
+            add(menu, "New Tab", #selector(newTab), "t")
+            menu.addItem(.separator())
+            add(menu, "Split Right", #selector(splitRight), "d")
+            add(menu, "Split Down", #selector(splitDown), "d", [.command, .shift])
+            menu.addItem(.separator())
+            add(menu, "New Project…", #selector(addProject), "n")
+            add(menu, "Remove Project…", #selector(removeProject))
+            menu.addItem(.separator())
+            add(menu, "Close Pane", #selector(closePane), "w")
+            add(menu, "Close Tab", #selector(closeTab), "w", [.command, .shift])
+        }
+        submenu("Edit") { menu in
+            add(menu, "Copy", #selector(NSText.copy(_:)), "c")
+            add(menu, "Paste", #selector(NSText.paste(_:)), "v")
+            add(menu, "Select All", #selector(NSText.selectAll(_:)), "a")
+            menu.addItem(.separator())
+            let find = #selector(TerminalView.performFindPanelAction(_:))
+            add(menu, "Find…", find, "f", tag: 1)
+            add(menu, "Find Next", find, "g", tag: 2)
+            add(menu, "Find Previous", find, "g", [.command, .shift], tag: 3)
+            menu.addItem(.separator())
+            add(menu, "Clear Buffer", #selector(clearBuffer), "k")
+        }
+        submenu("View") { menu in
+            add(menu, "Toggle Sidebar", #selector(toggleSidebar), "b")
+            add(menu, "Zoom Pane", #selector(toggleZoom), "\r", [.command, .shift])
+            menu.addItem(.separator())
+            add(menu, "Bigger Text", #selector(biggerText), "=")
+            add(menu, "Smaller Text", #selector(smallerText), "-")
+            add(menu, "Default Text Size", #selector(resetText), "0")
+            menu.addItem(.separator())
+            add(menu, "Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "\r")
+        }
+        submenu("Go") { menu in
+            add(menu, "Go to…", #selector(showPalette), "p")
+            add(menu, "Next Agent That Needs You", #selector(nextAttention), "j")
+            menu.addItem(.separator())
+            add(menu, "Previous Project", #selector(previousProject), up, [.command, .shift])
+            add(menu, "Next Project", #selector(nextProject), down, [.command, .shift])
+            menu.addItem(.separator())
+            // Shift+Tab also goes to the next tab; the local key monitor above handles it.
+            add(menu, "Previous Tab", #selector(previousTab), "\t", [.control, .shift])
+            add(menu, "Next Tab", #selector(nextTab), "\t", .control)
+            menu.addItem(.separator())
+            for number in 1...9 {
+                add(menu, "Project \(number)", #selector(selectProjectByNumber(_:)), "\(number)", tag: number)
+            }
+            menu.addItem(.separator())
+            add(menu, "Previous Pane", #selector(previousPane), "[")
+            add(menu, "Next Pane", #selector(nextPane), "]")
+            add(menu, "Pane on the Left", #selector(paneLeft), left, [.command, .option])
+            add(menu, "Pane on the Right", #selector(paneRight), right, [.command, .option])
+            add(menu, "Pane Above", #selector(paneUp), up, [.command, .option])
+            add(menu, "Pane Below", #selector(paneDown), down, [.command, .option])
+        }
+        submenu("Window") { menu in
+            add(menu, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")
+            add(menu, "Zoom", #selector(NSWindow.performZoom(_:)))
+            NSApp.windowsMenu = menu
+        }
+        return main
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(removeProject), #selector(newTab):
+            return store.activeProject != nil
+        case #selector(closePane), #selector(closeTab), #selector(splitRight), #selector(splitDown), #selector(clearBuffer):
+            return store.activePane != nil
+        default:
+            return true
+        }
+    }
+
+    // MARK: Actions
+
+    @objc private func newTab() { store.newTab() }
+    @objc private func splitRight() { store.split(.horizontal) }
+    @objc private func splitDown() { store.split(.vertical) }
+    @objc private func addProject() { controller.addProject() }
+    @objc private func removeProject() { store.activeProject.map(store.requestRemove) }
+    @objc private func closePane() { store.activePane.map(store.requestClose) }
+    @objc private func closeTab() { store.activeTab.map(store.requestClose) }
+    @objc private func clearBuffer() { store.activePane?.clearBuffer() }
+    @objc private func toggleSidebar() { controller.toggleSidebar() }
+    @objc private func toggleZoom() { store.toggleZoom() }
+    @objc private func biggerText() { store.changeFontSize(by: 1) }
+    @objc private func smallerText() { store.changeFontSize(by: -1) }
+    @objc private func resetText() { store.changeFontSize(by: nil) }
+    @objc private func showPalette() { controller.showPalette() }
+    @objc private func nextAttention() { if !store.revealNextAttention() { NSSound.beep() } }
+    @objc private func previousProject() { store.selectProject(offset: -1) }
+    @objc private func nextProject() { store.selectProject(offset: 1) }
+    @objc private func previousTab() { store.selectTab(offset: -1) }
+    @objc private func nextTab() { store.selectTab(offset: 1) }
+    @objc private func selectProjectByNumber(_ sender: NSMenuItem) { store.selectProject(at: sender.tag - 1) }
+    @objc private func previousPane() { store.cyclePane(offset: -1) }
+    @objc private func nextPane() { store.cyclePane(offset: 1) }
+    @objc private func paneLeft() { store.focusNeighbor(.left) }
+    @objc private func paneRight() { store.focusNeighbor(.right) }
+    @objc private func paneUp() { store.focusNeighbor(.up) }
+    @objc private func paneDown() { store.focusNeighbor(.down) }
+
+    @objc private func showSettings() {
+        if settings == nil { settings = SettingsWindowController(store: store) }
+        settings?.show()
+    }
+}

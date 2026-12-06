@@ -1,0 +1,439 @@
+import AppKit
+import HexotermKit
+import os
+import SwiftTerm
+
+/// Counts output batches on SwiftTerm's parse thread. The UI reads it twice a second,
+/// so terminal output never has to hop to the main thread just to be noticed.
+nonisolated final class OutputCounter: Sendable {
+    private let count = OSAllocatedUnfairLock(initialState: UInt64(0))
+    func bump() { count.withLock { $0 &+= 1 } }
+    var value: UInt64 { count.withLock { $0 } }
+}
+
+/// Sits between SwiftTerm and the view so the pane can see input, bells and links.
+final class TerminalDelegateProxy: TerminalViewDelegate {
+    weak var view: HexTerminalView?
+
+    init(view: HexTerminalView) { self.view = view }
+
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) { view?.sizeChanged(source: source, newCols: newCols, newRows: newRows) }
+    func setTerminalTitle(source: TerminalView, title: String) { view?.setTerminalTitle(source: source, title: title) }
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) { view?.hostCurrentDirectoryUpdate(source: source, directory: directory) }
+    func scrolled(source: TerminalView, position: Double) { view?.scrolled(source: source, position: position) }
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) { view?.rangeChanged(source: source, startY: startY, endY: endY) }
+    func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
+    func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus]) { view?.programStatusChanged(source: source, records: records) }
+
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        view?.pane?.noteInput()
+        view?.send(source: source, data: data)
+    }
+
+    func bell(source: TerminalView) {
+        view?.pane?.noteBell()
+    }
+
+    func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+            NSWorkspace.shared.open(URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath))
+        } else if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(), ["http", "https", "file", "mailto"].contains(scheme) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// OSC 52: programs may put text on the clipboard, but never read it.
+    func clipboardCopy(source: TerminalView, content: Data) {
+        guard content.count <= 1_048_576, let text = String(data: content, encoding: .utf8) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    func clipboardRead(source: TerminalView) -> Data? { nil }
+    func kittyClipboardCapabilities(source: TerminalView) -> KittyClipboardCapabilities { [] }
+    func kittyClipboardAvailableMimeTypes(source: TerminalView, location: KittyClipboardLocation) -> [String]? { nil }
+    func kittyClipboardRead(source: TerminalView, location: KittyClipboardLocation, mimeType: String) -> KittyClipboardReadResult? { nil }
+    func kittyClipboardWrite(source: TerminalView, location: KittyClipboardLocation, content: KittyClipboardWriteContent) -> KittyClipboardWriteResult { .unsupported }
+    func kittyClipboardRequestPermission(source: TerminalView, request: KittyClipboardPermissionRequest) -> KittyClipboardPermissionResult { .deny }
+}
+
+final class HexTerminalView: LocalProcessTerminalView {
+    weak var pane: TerminalPane?
+    private var proxy: TerminalDelegateProxy?
+
+    override init(frame: CGRect, font: NSFont? = nil, options: TerminalOptions) {
+        super.init(frame: frame, font: font, options: options)
+        let proxy = TerminalDelegateProxy(view: self)
+        self.proxy = proxy
+        terminalDelegate = proxy
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func mouseDown(with event: NSEvent) {
+        if window?.firstResponder !== self { window?.makeFirstResponder(self) }
+        pane?.noteClick()
+        super.mouseDown(with: event)
+    }
+}
+
+protocol TerminalPaneDelegate: AnyObject {
+    func paneDidFocus(_ pane: TerminalPane)
+    func paneDidExit(_ pane: TerminalPane)
+    func paneRequestsClose(_ pane: TerminalPane)
+    func paneMetadataChanged(_ pane: TerminalPane)
+}
+
+/// One terminal: the SwiftTerm view, its slim header, and the tracking that turns
+/// raw activity into a status.
+final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
+    static let headerHeight: CGFloat = 24
+
+    let id: UUID
+    weak var delegate: (any TerminalPaneDelegate)?
+    let terminal: HexTerminalView
+    private let header = PaneHeaderView()
+    private let dimmer = PassthroughView()
+
+    private(set) var title = ""
+    private(set) var cwd: String
+    private(set) var status: PaneStatus = .shell
+    private(set) var isAgent = false
+    private(set) var foregroundName: String?
+    private(set) var exited = false
+    /// The name of the agent in the foreground, and the last agent that quit (for the sidebar monitor).
+    private(set) var agentName: String?
+    private(set) var exitedAgent: String?
+
+    var showsHeader = false {
+        didSet {
+            guard showsHeader != oldValue else { return }
+            header.isHidden = !showsHeader
+            needsLayout = true
+        }
+    }
+
+    var isActivePane = true {
+        didSet {
+            guard isActivePane != oldValue else { return }
+            refreshChrome()
+        }
+    }
+
+    private let counter = OutputCounter()
+    private var lastCount: UInt64 = 0
+    private var tracker = StatusTracker()
+    private var lastInput: TimeInterval = 0
+    private var bellPending = false
+    private var samples = 0
+    private var lastGroup: pid_t = 0
+    private var metalAttempted = false
+    private let shellName: String
+
+    init(id: UUID, cwd: String, font: NSFont, fontSmoothing: Bool) {
+        self.id = id
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: cwd, isDirectory: &isDirectory) && isDirectory.boolValue
+        self.cwd = exists ? cwd : NSHomeDirectory()
+
+        var options = TerminalOptions.default
+        options.scrollback = 20_000
+        options.termName = "xterm-256color"
+        options.cursorStyle = .steadyBar
+        terminal = HexTerminalView(frame: CGRect(x: 0, y: 0, width: 800, height: 500), font: font, options: options)
+
+        let shell = Self.loginShell()
+        shellName = (shell as NSString).lastPathComponent
+        super.init(frame: CGRect(x: 0, y: 0, width: 800, height: 500))
+
+        wantsLayer = true
+        dimmer.wantsLayer = true
+        terminal.pane = self
+        terminal.processDelegate = self
+        applyTheme()
+        terminal.bellStyle = .sound
+        terminal.fontSmoothing = fontSmoothing
+        terminal.caretViewTracksFocus = true
+        terminal.setAccessibilityLabel("Terminal")
+        addSubview(terminal)
+
+        header.pane = self
+        header.isHidden = true
+        addSubview(header)
+
+        dimmer.isHidden = true
+        addSubview(dimmer)
+
+        let counter = counter
+        terminal.setProcessOutputHandler { counter.bump() }
+        terminal.startProcess(
+            executable: shell,
+            args: [],
+            environment: Self.environment(paneID: id),
+            execName: "-" + shellName,
+            currentDirectory: self.cwd
+        )
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private static func loginShell() -> String {
+        if let shell = ProcessInfo.processInfo.environment["SHELL"], FileManager.default.isExecutableFile(atPath: shell) { return shell }
+        if let entry = getpwuid(getuid()), let shell = entry.pointee.pw_shell {
+            let path = String(cString: shell)
+            if FileManager.default.isExecutableFile(atPath: path) { return path }
+        }
+        return "/bin/zsh"
+    }
+
+    private static func environment(paneID: UUID) -> [String] {
+        var environment = ProcessInfo.processInfo.environment
+        // Hexoterm may itself have been started from inside an agent session; do not leak that into new shells.
+        for key in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "TERM_SESSION_ID", "TMUX", "TMUX_PANE"] {
+            environment.removeValue(forKey: key)
+        }
+        environment["TERM"] = "xterm-256color"
+        environment["COLORTERM"] = "truecolor"
+        environment["TERM_PROGRAM"] = "Hexoterm"
+        environment["HEXOTERM_PANE"] = paneID.uuidString
+        if environment["LANG"] == nil { environment["LANG"] = "en_US.UTF-8" }
+        return environment.map { "\($0.key)=\($0.value)" }
+    }
+
+    // MARK: Layout and chrome
+
+    override func layout() {
+        super.layout()
+        let top = showsHeader ? Self.headerHeight : 0
+        header.frame = NSRect(x: 0, y: 0, width: bounds.width, height: Self.headerHeight)
+        terminal.frame = NSRect(x: 8, y: top + 6, width: max(0, bounds.width - 12), height: max(0, bounds.height - top - 10))
+        dimmer.frame = bounds
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil, !metalAttempted else { return }
+        metalAttempted = true
+        if ProcessInfo.processInfo.environment["HEXOTERM_NO_METAL"] == nil {
+            try? terminal.setUseMetal(true)
+            terminal.nativeBackgroundColor = NSColor.clear
+        }
+        if ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT"] != nil {
+            terminal.suspendsRenderingWhenNotVisible = false
+        }
+    }
+
+    func applyTheme() {
+        // The pane paints the tinted background; the terminal on top leaves its default background clear.
+        layer?.backgroundColor = Theme.terminalFill.cgColor
+        dimmer.layer?.backgroundColor = Theme.terminalBackground.withAlphaComponent(0.38).cgColor
+        terminal.installColors(Theme.terminalPalette)
+        terminal.nativeForegroundColor = Theme.terminalForeground
+        terminal.nativeBackgroundColor = NSColor.clear
+        terminal.caretColor = Theme.cursor
+        terminal.selectedTextBackgroundColor = Theme.selection
+        terminal.updateColorScheme(Theme.isDark ? .dark : .light)
+        header.needsDisplay = true
+    }
+
+    private func refreshChrome() {
+        dimmer.isHidden = isActivePane || !showsHeader
+        header.needsDisplay = true
+    }
+
+    func refreshHeader() {
+        dimmer.isHidden = isActivePane || !showsHeader
+        header.needsDisplay = true
+    }
+
+    /// What the sidebar monitor shows for this pane, or nil if no agent has run here.
+    var agentState: AgentState? {
+        if isAgent {
+            switch status {
+            case .attention: return .needsYou
+            case .working: return .running
+            default: return .sleeping
+            }
+        }
+        return exitedAgent == nil ? nil : .stopped
+    }
+
+    /// A short line about what the agent is doing, taken from its terminal title.
+    var activity: String {
+        if agentState == .stopped { return "exited" }
+        let trimmed = title.drop { !($0.isLetter || $0.isNumber) }
+        if !trimmed.isEmpty { return String(trimmed) }
+        return status == .working ? "working…" : "waiting for you"
+    }
+
+    var displayTitle: String {
+        if !title.isEmpty { return title }
+        return (foregroundName ?? shellName) + " · " + (cwd as NSString).lastPathComponent
+    }
+
+    func setFont(_ font: NSFont, smoothing: Bool) {
+        terminal.fontSmoothing = smoothing
+        terminal.font = font
+    }
+
+    func focus() {
+        window?.makeFirstResponder(terminal)
+    }
+
+    func clearBuffer() {
+        terminal.feed(text: "\u{1b}[3J")
+        terminal.send(txt: "\u{0c}")
+    }
+
+    func terminate() {
+        guard !exited else { return }
+        exited = true
+        terminal.setProcessOutputHandler(nil)
+        terminal.terminate()
+    }
+
+    // MARK: Events from the terminal
+
+    func noteInput() { lastInput = ProcessInfo.processInfo.systemUptime }
+    func noteBell() { bellPending = true }
+    func noteClick() { delegate?.paneDidFocus(self) }
+    func requestClose() { delegate?.paneRequestsClose(self) }
+
+    /// Samples the pane; called twice a second. Returns true when something the UI shows has changed.
+    func sample(seen: Bool, slow: Bool, pulse: Bool) -> Bool {
+        guard !exited else { return false }
+        header.pulse = pulse
+        samples += 1
+        let count = counter.value
+        let outputChanged = count != lastCount
+        lastCount = count
+
+        var changed = false
+        let wasAgent = isAgent
+        let shell = terminal.process?.shellPid ?? 0
+        let group = ProcInfo.foregroundGroup(pty: terminal.process?.childfd ?? -1, shell: shell)
+        if let group {
+            if group != lastGroup || slow {
+                lastGroup = group
+                let described = ProcInfo.describe(group)
+                if described.name != foregroundName || described.isAgent != isAgent { changed = true }
+                foregroundName = described.name
+                isAgent = described.isAgent
+            }
+        } else if lastGroup != 0 {
+            lastGroup = 0
+            foregroundName = nil
+            isAgent = false
+            changed = true
+        }
+
+        if isAgent {
+            agentName = foregroundName
+            exitedAgent = nil
+        } else if wasAgent {
+            exitedAgent = agentName
+            agentName = nil
+            changed = true
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let next = tracker.update(.init(
+            isAgent: isAgent,
+            hasForegroundJob: group != nil,
+            outputChanged: outputChanged,
+            recentInput: now - lastInput < 0.7,
+            titleSpinner: Self.startsWithSpinner(title),
+            seen: seen,
+            bell: bellPending
+        ))
+        bellPending = false
+        if next != status {
+            status = next
+            changed = true
+        }
+        if slow, let live = ProcInfo.currentDirectory(of: shell), live != cwd {
+            cwd = live
+            changed = true
+        }
+        if changed || (status == .working && showsHeader) { header.needsDisplay = true }
+        return changed
+    }
+
+    /// Claude Code animates a braille spinner at the start of the title while it works.
+    private static func startsWithSpinner(_ title: String) -> Bool {
+        guard let first = title.unicodeScalars.first else { return false }
+        return (0x2800...0x28FF).contains(first.value)
+    }
+
+    // MARK: LocalProcessTerminalViewDelegate
+
+    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
+
+    func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
+        let cleaned = String(String.UnicodeScalarView(title.unicodeScalars.filter { $0.properties.generalCategory != .control }.prefix(200)))
+        guard cleaned != self.title else { return }
+        self.title = cleaned
+        delegate?.paneMetadataChanged(self)
+    }
+
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
+        guard let directory else { return }
+        let path = URL(string: directory).flatMap { $0.scheme == "file" ? $0.path : nil } ?? directory
+        guard path.hasPrefix("/"), path != cwd else { return }
+        cwd = path
+        delegate?.paneMetadataChanged(self)
+    }
+
+    func processTerminated(source: TerminalView, exitCode: Int32?) {
+        guard !exited else { return }
+        exited = true
+        delegate?.paneDidExit(self)
+    }
+}
+
+/// The strip above a pane in a split: status, title, working directory, close.
+final class PaneHeaderView: FlippedView {
+    weak var pane: TerminalPane?
+    var pulse = false
+    private var hovered = false { didSet { needsDisplay = true } }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let pane else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if point.x > bounds.width - 26 {
+            pane.requestClose()
+        } else {
+            pane.focus()
+            pane.noteClick()
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let pane else { return }
+        Theme.chromeFill.setFill()
+        bounds.fill()
+
+        Draw.statusDot(pane.status, center: NSPoint(x: 14, y: bounds.height / 2), pulse: pulse)
+        let font = Theme.ui(11, pane.isActivePane ? .medium : .regular)
+        let directory = PathDisplay.abbreviate(pane.cwd)
+        let directoryWidth = min(Draw.width(of: directory, font: Theme.ui(11)), bounds.width * 0.4)
+        let trailing: CGFloat = 28
+        Draw.text(pane.displayTitle, in: NSRect(x: 26, y: 5, width: max(0, bounds.width - 26 - directoryWidth - trailing - 12), height: 15), font: font, color: pane.isActivePane ? Theme.text : Theme.textDim)
+        Draw.text(directory, in: NSRect(x: bounds.width - trailing - directoryWidth, y: 5, width: directoryWidth, height: 15), font: Theme.ui(11), color: Theme.textFaint, alignment: .right)
+        if hovered {
+            Draw.closeGlyph(in: NSRect(x: bounds.width - 24, y: 2, width: 20, height: 20), color: Theme.textDim)
+        }
+    }
+}

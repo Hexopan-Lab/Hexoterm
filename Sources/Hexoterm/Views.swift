@@ -1,0 +1,159 @@
+import AppKit
+import HexotermKit
+
+class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Lets clicks through to whatever is underneath.
+final class PassthroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+enum Draw {
+    static func text(_ string: String, in rect: NSRect, font: NSFont, color: NSColor, alignment: NSTextAlignment = .left) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        paragraph.alignment = alignment
+        (string as NSString).draw(
+            with: rect,
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+            attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
+        )
+    }
+
+    static func width(of string: String, font: NSFont) -> CGFloat {
+        ceil((string as NSString).size(withAttributes: [.font: font]).width)
+    }
+
+    /// The status dot. Working agents get a halo that alternates with pulse; nil draws a hollow "not started" ring.
+    static func statusDot(_ status: PaneStatus?, center: NSPoint, pulse: Bool) {
+        let color = Theme.color(for: status)
+        guard let status else {
+            let ring = NSBezierPath(ovalIn: NSRect(x: center.x - 3, y: center.y - 3, width: 6, height: 6))
+            ring.lineWidth = 1.2
+            color.setStroke()
+            ring.stroke()
+            return
+        }
+        if status == .working || status == .attention {
+            let radius: CGFloat = status == .working && pulse ? 7 : 6
+            color.withAlphaComponent(status == .working && pulse ? 0.18 : 0.30).setFill()
+            NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)).fill()
+        }
+        let radius: CGFloat = status == .shell ? 2.5 : 3.5
+        color.setFill()
+        NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)).fill()
+    }
+
+    static func closeGlyph(in rect: NSRect, color: NSColor) {
+        let path = NSBezierPath()
+        let inset = rect.insetBy(dx: rect.width / 2 - 3.5, dy: rect.height / 2 - 3.5)
+        path.move(to: NSPoint(x: inset.minX, y: inset.minY))
+        path.line(to: NSPoint(x: inset.maxX, y: inset.maxY))
+        path.move(to: NSPoint(x: inset.maxX, y: inset.minY))
+        path.line(to: NSPoint(x: inset.minX, y: inset.maxY))
+        path.lineWidth = 1.3
+        path.lineCapStyle = .round
+        color.setStroke()
+        path.stroke()
+    }
+}
+
+/// A flat text button that lights up under the pointer.
+final class HoverButton: FlippedView {
+    var title: String { didSet { needsDisplay = true } }
+    var detail = "" { didSet { needsDisplay = true } }
+    var font = Theme.ui(12, .medium)
+    var alignment: NSTextAlignment = .center
+    var filled = false
+    var onClick: (() -> Void)?
+    /// When set, the button shows this menu instead of calling onClick on a right click.
+    var menuProvider: (() -> NSMenu)?
+    private var hovered = false { didSet { needsDisplay = true } }
+
+    init(title: String) {
+        self.title = title
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func mouseDown(with event: NSEvent) {}
+
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard let menu = menuProvider?() else { return }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hovered || filled {
+            (hovered ? Theme.selected : Theme.hover).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+        }
+        let lineHeight = ceil(font.ascender - font.descender)
+        let y = ((bounds.height - lineHeight) / 2).rounded()
+        let inset: CGFloat = alignment == .center ? 2 : 10
+        Draw.text(title, in: NSRect(x: inset, y: y, width: bounds.width - inset * 2, height: lineHeight + 2), font: font, color: hovered ? Theme.text : Theme.textDim, alignment: alignment)
+        if !detail.isEmpty {
+            Draw.text(detail, in: NSRect(x: inset, y: y, width: bounds.width - inset * 2, height: lineHeight + 2), font: font, color: Theme.textFaint, alignment: .right)
+        }
+    }
+}
+
+private final class MenuAction: NSObject {
+    let handler: () -> Void
+    init(handler: @escaping () -> Void) { self.handler = handler }
+    @objc func run() { handler() }
+}
+
+/// A menu item that runs a closure.
+func actionItem(_ title: String, enabled: Bool = true, handler: @escaping () -> Void) -> NSMenuItem {
+    let action = MenuAction(handler: handler)
+    let item = NSMenuItem(title: title, action: enabled ? #selector(MenuAction.run) : nil, keyEquivalent: "")
+    item.target = action
+    item.representedObject = action
+    return item
+}
+
+enum Prompt {
+    static func text(title: String, message: String, value: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        let field = NSTextField(string: value)
+        field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func confirm(title: String, message: String, action: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: action)
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+}

@@ -1,0 +1,333 @@
+import AppKit
+import HexotermKit
+
+/// The one window: sidebar on the left, tab bar across the top, the active tab's panes below.
+final class MainWindowController: NSWindowController, NSWindowDelegate {
+    let store: WorkspaceStore
+    private let root = RootView()
+    private let sidebar: SidebarView
+    private let tabBar: TabBarView
+    private let content = FlippedView()
+    private let emptyState = EmptyStateView()
+    private let resizeHandle = SidebarResizeHandle()
+    private var palette: PaletteView?
+    private weak var shownContainer: NSView?
+
+    init(store: WorkspaceStore) {
+        self.store = store
+        sidebar = SidebarView(store: store)
+        tabBar = TabBarView(store: store)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1360, height: 860),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.titlebarAppearsTransparent = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.titleVisibility = .hidden
+        window.minSize = NSSize(width: 640, height: 360)
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        window.center()
+        window.setFrameAutosaveName("HexotermMainWindow")
+        super.init(window: window)
+        window.delegate = self
+
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NSColor.clear.cgColor
+        root.owner = self
+        root.addSubview(content)
+        root.addSubview(tabBar)
+        root.addSubview(sidebar)
+        root.addSubview(resizeHandle)
+        window.contentView = root
+
+        emptyState.onNewTab = { [weak store] in store?.newTab() }
+        emptyState.onAddProject = { [weak self] in self?.addProject() }
+        sidebar.onGoTo = { [weak self] in self?.showPalette() }
+        sidebar.onAddProject = { [weak self] in self?.addProject() }
+        resizeHandle.onDrag = { [weak self] x in
+            guard let self else { return }
+            self.store.sidebarWidth = Double(min(max(x, 170), 460))
+            root.needsLayout = true
+        }
+
+        store.onChange = { [weak self] change in
+            switch change {
+            case .structure: self?.reload()
+            case .status: self?.refreshStatus()
+            case .theme:
+                self?.reload()
+                self?.redrawEverything()
+            }
+        }
+        store.prepareActiveTab()
+        reload()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    // MARK: Layout
+
+    fileprivate func layoutRoot() {
+        let bounds = root.bounds
+        let sidebarWidth: CGFloat = store.sidebarHidden ? 0 : CGFloat(store.sidebarWidth)
+        sidebar.isHidden = store.sidebarHidden
+        resizeHandle.isHidden = store.sidebarHidden
+        sidebar.frame = NSRect(x: 0, y: 0, width: sidebarWidth, height: bounds.height)
+        resizeHandle.frame = NSRect(x: sidebarWidth - 3, y: 0, width: 6, height: bounds.height)
+        let left = store.sidebarHidden ? 0 : sidebarWidth
+        let fullScreen = window?.styleMask.contains(.fullScreen) == true
+        tabBar.leadingInset = store.sidebarHidden && !fullScreen ? 74 : 0
+        tabBar.frame = NSRect(x: left, y: 0, width: max(0, bounds.width - left), height: Theme.barHeight)
+        content.frame = NSRect(x: left, y: Theme.barHeight, width: max(0, bounds.width - left), height: max(0, bounds.height - Theme.barHeight))
+        content.subviews.first?.frame = content.bounds
+        palette?.frame = bounds
+        positionWindowButtons()
+    }
+
+    /// Centers the traffic lights on the tab bar, which is taller than a standard title bar.
+    private func positionWindowButtons() {
+        guard let window, !window.styleMask.contains(.fullScreen),
+              let close = window.standardWindowButton(.closeButton),
+              let minimize = window.standardWindowButton(.miniaturizeButton),
+              let zoom = window.standardWindowButton(.zoomButton),
+              let titlebar = close.superview, let container = titlebar.superview, let frameView = container.superview
+        else { return }
+        let height = Theme.barHeight
+        let target = NSRect(x: 0, y: frameView.bounds.height - height, width: frameView.bounds.width, height: height)
+        if container.frame != target { container.frame = target }
+        var x: CGFloat = 14
+        for button in [close, minimize, zoom] {
+            let origin = NSPoint(x: x, y: ((titlebar.bounds.height - button.frame.height) / 2).rounded())
+            if button.frame.origin != origin { button.setFrameOrigin(origin) }
+            x += 20
+        }
+    }
+
+    func windowDidResize(_ notification: Notification) { positionWindowButtons() }
+    func windowDidExitFullScreen(_ notification: Notification) { root.needsLayout = true }
+    func windowDidEnterFullScreen(_ notification: Notification) { root.needsLayout = true }
+    func windowDidBecomeKey(_ notification: Notification) {
+        positionWindowButtons()
+        WindowBlur.apply(Int(store.blurRadius), to: window)
+    }
+
+    // MARK: Reloading
+
+    private func redrawEverything() {
+        func mark(_ view: NSView) {
+            view.needsDisplay = true
+            view.subviews.forEach(mark)
+        }
+        mark(root)
+    }
+
+    private func reload() {
+        window?.appearance = Theme.appearance
+        window?.backgroundColor = .clear
+        WindowBlur.apply(Int(store.blurRadius), to: window)
+        sidebar.reload()
+        tabBar.reload()
+        let wanted: NSView
+        if let tab = store.activeTab {
+            tab.container.store = store
+            tab.container.reload()
+            wanted = tab.container
+        } else {
+            emptyState.hasProject = store.activeProject != nil
+            wanted = emptyState
+        }
+        if shownContainer !== wanted || wanted.superview !== content {
+            content.subviews.forEach { $0.removeFromSuperview() }
+            wanted.frame = content.bounds
+            content.addSubview(wanted)
+            shownContainer = wanted
+        }
+        window?.title = store.activeProject.map { "\($0.name) — Hexoterm" } ?? "Hexoterm"
+        root.needsLayout = true
+        focusActivePane()
+    }
+
+    private func refreshStatus() {
+        sidebar.refreshStatus()
+        tabBar.refreshStatus()
+    }
+
+    func focusActivePane() {
+        guard palette == nil, let window else { return }
+        if let pane = store.activePane {
+            if window.firstResponder !== pane.terminal { window.makeFirstResponder(pane.terminal) }
+        } else {
+            window.makeFirstResponder(nil)
+        }
+    }
+
+    // MARK: Commands
+
+    func toggleSidebar() {
+        store.sidebarHidden.toggle()
+        root.needsLayout = true
+    }
+
+    func addProject() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add Project"
+        panel.message = "Choose one or more project folders"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK else { return }
+            panel.urls.forEach { self?.store.addProject(path: $0.path) }
+        }
+    }
+
+    func showPalette() {
+        if palette != nil {
+            closePalette()
+            return
+        }
+        let view = PaletteView(items: paletteItems()) { [weak self] in self?.closePalette() }
+        view.frame = root.bounds
+        root.addSubview(view)
+        palette = view
+        view.activate()
+    }
+
+    private func closePalette() {
+        palette?.removeFromSuperview()
+        palette = nil
+        focusActivePane()
+    }
+
+    /// Agents that need you come first, then working ones, then every project, then commands.
+    private func paletteItems() -> [PaletteItem] {
+        var panes: [(priority: Int, item: PaletteItem)] = []
+        for project in store.projects {
+            for pane in project.livePanes where pane.isAgent || pane.status != .shell {
+                let item = PaletteItem(title: "\(project.name) › \(pane.displayTitle)", subtitle: pane.status.label, status: .some(pane.status)) { [weak self, weak pane] in
+                    if let pane { self?.store.reveal(pane) }
+                }
+                panes.append((pane.status.priority, item))
+            }
+        }
+        var items = panes.sorted { $0.priority > $1.priority }.map(\.item)
+        for project in store.projects {
+            let status: PaneStatus? = project.isLive ? project.status ?? .shell : nil
+            items.append(PaletteItem(title: project.name, subtitle: PathDisplay.abbreviate(project.path), status: .some(status)) { [weak self] in
+                self?.store.selectProject(project)
+            })
+        }
+        items.append(PaletteItem(title: "New Tab", subtitle: "⌘T", status: nil) { [weak self] in self?.store.newTab() })
+        items.append(PaletteItem(title: "Add Project…", subtitle: "⌘N", status: nil) { [weak self] in self?.addProject() })
+        return items
+    }
+
+    /// Renders the window contents to a PNG; used to check the layout without screen recording rights.
+    func writeSnapshot(to path: String) { Self.writeSnapshot(of: window, to: path) }
+
+    static func writeSnapshot(of window: NSWindow?, to path: String) {
+        // An app may capture its own window without screen recording permission; this also shows Metal content.
+        typealias Capture = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        if ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_OFFSCREEN"] == nil, let window, let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") {
+            let capture = unsafeBitCast(symbol, to: Capture.self)
+            if let image = capture(.null, 1 << 3, UInt32(window.windowNumber), 1 | 8)?.takeRetainedValue(), image.width > 1 {
+                try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                return
+            }
+        }
+        guard let view = window?.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+    }
+
+    /// Names the view that would receive a click at a point given in top-left window coordinates.
+    func hitDescription(x: CGFloat, y: CGFloat) -> String {
+        guard let window, let frameView = window.contentView?.superview else { return "none" }
+        let point = NSPoint(x: x, y: frameView.bounds.height - y)
+        return frameView.hitTest(point).map { String(describing: type(of: $0)) } ?? "none"
+    }
+}
+
+/// The same behind-window blur iTerm2 uses: the window server blurs whatever is behind a see-through window
+/// by a chosen radius. It is a private call, so it is looked up at run time and skipped if it is missing.
+enum WindowBlur {
+    private typealias Connection = @convention(c) () -> Int32
+    private typealias SetBlur = @convention(c) (Int32, Int32, Int32) -> Int32
+
+    static func apply(_ radius: Int, to window: NSWindow?) {
+        guard let window, window.windowNumber > 0 else { return }
+        let handle = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+        guard let connection = dlsym(handle, "CGSMainConnectionID"), let setBlur = dlsym(handle, "CGSSetWindowBackgroundBlurRadius") else { return }
+        _ = unsafeBitCast(setBlur, to: SetBlur.self)(unsafeBitCast(connection, to: Connection.self)(), Int32(window.windowNumber), Int32(radius))
+    }
+}
+
+private final class RootView: FlippedView {
+    weak var owner: MainWindowController?
+
+    override func layout() {
+        super.layout()
+        owner?.layoutRoot()
+    }
+}
+
+private final class SidebarResizeHandle: NSView {
+    var onDrag: ((CGFloat) -> Void)?
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func mouseDown(with event: NSEvent) {}
+
+    override func mouseDragged(with event: NSEvent) {
+        onDrag?(event.locationInWindow.x)
+    }
+}
+
+/// Shown when the active project has no tabs, or there are no projects at all.
+private final class EmptyStateView: FlippedView {
+    var onNewTab: (() -> Void)?
+    var onAddProject: (() -> Void)?
+    var hasProject = true { didSet { rebuild() } }
+
+    private let primary = HoverButton(title: "")
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        primary.filled = true
+        addSubview(primary)
+        rebuild()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func rebuild() {
+        if hasProject {
+            primary.title = "New Tab  ⌘T"
+            primary.onClick = { [weak self] in self?.onNewTab?() }
+        } else {
+            primary.title = "Add Project  ⌘N"
+            primary.onClick = { [weak self] in self?.onAddProject?() }
+        }
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        let y = (bounds.height / 2).rounded() + 6
+        primary.frame = NSRect(x: (bounds.width - 160) / 2, y: y, width: 160, height: 32)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let message = hasProject ? "No terminals open in this project" : "Add a project folder to get started"
+        Draw.text(message, in: NSRect(x: 0, y: bounds.height / 2 - 30, width: bounds.width, height: 20), font: Theme.ui(14), color: Theme.textDim, alignment: .center)
+    }
+}
