@@ -114,6 +114,10 @@ swift scripts/make-icons.swift    # redraw the app icon
 
 For layout debugging, `HEXOTERM_SNAPSHOT=/tmp/out.png HEXOTERM_STATE_DIR=/tmp/state .build/debug/Hexoterm` renders the window to a PNG and quits.
 
+## Sponsor
+
+If Hexoterm is useful to you, you can [sponsor its development](https://github.com/sponsors/abedinia).
+
 ## License
 
 MIT. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.
