@@ -10,7 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationDidFinishLaunching(_ notification: Notification) {
         store = WorkspaceStore()
         controller = MainWindowController(store: store)
-        AppIcons.apply()
+        AppIcons.apply(store.iconID)
         NSApp.mainMenu = buildMenu()
         if ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT"] != nil {
             // Diagnostics: come forward briefly, then hand the keyboard straight back.
@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let busy = store.allPanes.count { $0.status != .shell }
         if busy > 0, ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT"] == nil {
-            let message = "\(busy) terminal\(busy == 1 ? " is" : "s are") still running something. Agents can be picked back up next launch."
+            let message = "\(busy) terminal\(busy == 1 ? " is" : "s are") still running something." + (store.resumeAgents ? " Agents continue where they left off when you open their tab again." : "")
             guard Prompt.confirm(title: "Quit Hexoterm?", message: message, action: "Quit") else { return .terminateCancel }
         }
         return .terminateNow
@@ -94,13 +94,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 case "next-project": store.selectProject(offset: 1)
                 case "prev-project": store.selectProject(offset: -1)
                 case "prev-tab": store.selectTab(offset: -1)
+                case "overview": store.toggleOverview()
+                case "wait": try? await Task.sleep(for: .seconds(10))
                 case "hide-sidebar": controller.toggleSidebar()
                 case "add-projects":
                     // Diagnostics: add the folders listed in HEXOTERM_SNAPSHOT_PROJECTS (colon separated).
                     (ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_PROJECTS"] ?? "").split(separator: ":").forEach { store.addProject(path: String($0)) }
                 case _ where step.hasPrefix("project-"):
                     if let number = Int(step.dropFirst(8)) { store.selectProject(at: number - 1) }
+                case _ where step.hasPrefix("click-"):
+                    // Diagnostics: click-120x300 clicks at that point, measured from the top left of the window.
+                    let point = step.dropFirst(6).split(separator: "x").compactMap { Double($0) }
+                    if point.count == 2 { controller.click(x: point[0], y: point[1]) }
                 case "opacity-solid": store.setTransparency(0)
+                case _ where step.hasPrefix("theme-"): store.setTheme(String(step.dropFirst(6)))
+                case _ where step.hasPrefix("icon-"): store.setIcon(String(step.dropFirst(5)))
                 case _ where step.hasPrefix("run-"):
                     // Diagnostics: start a stand-in agent from HEXOTERM_SNAPSHOT_BIN in the active pane.
                     let bin = ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_BIN"] ?? "."
@@ -109,10 +117,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 default: print("unknown step:", step)
                 }
                 try? await Task.sleep(for: .milliseconds(700))
-                print(step, "->", "tabs:", store.activeProject?.tabs.count ?? 0, "panes:", store.activeTab?.panes.count ?? 0, "active:", store.activeTab.flatMap { tab in tab.tree.leaves.firstIndex(of: tab.activePane) } ?? -1, "firstResponderIsActive:", controller.window?.firstResponder === store.activePane?.terminal)
+                print(step, "->", "tabs:", store.activeProject?.tabs.count ?? 0, "panes:", store.activeTab?.panes.count ?? 0, "active:", store.activeTab.flatMap { tab in tab.tree.leaves.firstIndex(of: tab.activePane) } ?? -1, "firstResponderIsActive:", controller.window?.firstResponder === store.activePane?.terminal, "metal:", store.activePane?.terminal.isUsingMetalRenderer ?? false, "renders:", store.activePane?.terminal.diagnostics.renders ?? 0, "rows:", store.activePane?.terminal.diagnostics.metalRowsRebuilt ?? 0, "glyphs:", store.activePane?.terminal.diagnostics.glyphAtlasLookups ?? 0)
             }
             if let settingsPath = ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_SETTINGS"] {
                 showSettings()
+                // Diagnostics: HEXOTERM_SNAPSHOT_SETTINGS_PAGE picks the page (appearance, text, keyboard or agents).
+                settings?.show(page: ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_SETTINGS_PAGE"].flatMap(SettingsPage.init))
                 try? await Task.sleep(for: .milliseconds(1200))
                 MainWindowController.writeSnapshot(of: settings?.window, to: settingsPath)
                 settings?.close()
@@ -128,7 +138,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             print("hit row:", controller.hitDescription(x: 60, y: 130))
             print("hit terminal:", controller.hitDescription(x: sidebar + 200, y: 300))
             print("status:", store.allPanes.map { "\($0.foregroundName ?? "-"):\($0.status.rawValue)" }, "badge:", NSApp.dockTile.badgeLabel ?? "none")
+            print("usage:", store.allPanes.map { "\($0.foregroundName ?? "-"):\(Int(($0.usage.cpu * 100).rounded()))%:\(ByteFormat.memory($0.usage.memory))" })
+            print("limits:", store.limits.shown.map { limits in "\(limits.agent) " + limits.windows.map { "\($0.label)=\(Int(($0.used * 100).rounded()))%" }.joined(separator: ",") })
             print("font:", store.font.fontName, store.font.pointSize, "smoothing:", store.fontSmoothing)
+            print("projects:", store.projects.map(\.name), "ticked:", controller.sidebar.ticked?.count ?? -1, "active:", store.activeProject?.name ?? "none", "cwd:", store.activePane?.cwd ?? "none")
             print("panes:", store.allPanes.count, "metal:", store.allPanes.map(\.terminal.isUsingMetalRenderer))
             NSApp.terminate(nil)
         }
@@ -172,6 +185,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         submenu("Shell") { menu in
             add(menu, "New Tab", #selector(newTab), "t")
+            for (index, agent) in store.installedAgents.enumerated() {
+                add(menu, "New Tab with \(agent)", #selector(newAgentTab(_:)), "\(index + 1)", [.command, .option], tag: index)
+            }
             menu.addItem(.separator())
             add(menu, "Split Right", #selector(splitRight), "d")
             add(menu, "Split Down", #selector(splitDown), "d", [.command, .shift])
@@ -206,6 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         submenu("Go") { menu in
             add(menu, "Go to…", #selector(showPalette), "p")
+            add(menu, "Overview", #selector(toggleOverview), "o")
             add(menu, "Next Agent That Needs You", #selector(nextAttention), "j")
             menu.addItem(.separator())
             add(menu, "Previous Project", #selector(previousProject), up, [.command, .shift])
@@ -236,10 +253,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(removeProject), #selector(newTab):
+        case #selector(removeProject), #selector(newTab), #selector(newAgentTab(_:)):
             return store.activeProject != nil
-        case #selector(closePane), #selector(closeTab), #selector(splitRight), #selector(splitDown), #selector(clearBuffer):
+        case #selector(closePane):
+            return store.activePane != nil || store.overviewShown || settings?.window?.isKeyWindow == true
+        case #selector(splitRight), #selector(splitDown):
             return store.activePane != nil
+        case #selector(closeTab), #selector(clearBuffer), #selector(toggleZoom), #selector(previousPane), #selector(nextPane),
+             #selector(paneLeft), #selector(paneRight), #selector(paneUp), #selector(paneDown):
+            return store.activePane != nil && !store.overviewShown
         default:
             return true
         }
@@ -248,11 +270,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     // MARK: Actions
 
     @objc private func newTab() { store.newTab() }
+    @objc private func newAgentTab(_ sender: NSMenuItem) { store.newTab(running: store.installedAgents[sender.tag]) }
+    @objc private func toggleOverview() { store.toggleOverview() }
     @objc private func splitRight() { store.split(.horizontal) }
     @objc private func splitDown() { store.split(.vertical) }
     @objc private func addProject() { controller.addProject() }
     @objc private func removeProject() { store.activeProject.map(store.requestRemove) }
-    @objc private func closePane() { store.activePane.map(store.requestClose) }
+    @objc private func closePane() {
+        // ⌘W in the Settings window closes that window.
+        if let window = settings?.window, window.isKeyWindow { return window.close() }
+        // With the overview in front, ⌘W closes that and never a terminal you cannot see.
+        if store.overviewShown { store.setOverview(false) } else { store.activePane.map(store.requestClose) }
+    }
     @objc private func closeTab() { store.activeTab.map(store.requestClose) }
     @objc private func clearBuffer() { store.activePane?.clearBuffer() }
     @objc private func toggleSidebar() { controller.toggleSidebar() }

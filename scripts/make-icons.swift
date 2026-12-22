@@ -1,110 +1,222 @@
-// Draws the Hexoterm app icon: a dark terminal window with a prompt on a light tile.
-// Writes Assets/AppIcon.icns. Run from the repository root: swift scripts/make-icons.swift [preview.png]
+// Draws the app icons you can choose in Settings: near-black shapes lit by an electric-blue AI spark, on a navy tile.
+// Writes Assets/Icons/<id>.png for each, and Assets/AppIcon.icns from the default one.
+// Run from the repository root: swift scripts/make-icons.swift [preview.png]
 import AppKit
+import CoreImage
 
 let size = 1024
-let ink = NSColor(srgbRed: 0.035, green: 0.043, blue: 0.063, alpha: 1)
-let accent = NSColor(srgbRed: 0.37, green: 0.92, blue: 0.83, alpha: 1)
+let canvas = CGRect(x: 0, y: 0, width: size, height: size)
+let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+let ciContext = CIContext()
 
-func rounded(_ rect: NSRect, _ radius: CGFloat) -> NSBezierPath {
-    NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+func rgb(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat, _ alpha: CGFloat = 1) -> CGColor {
+    CGColor(srgbRed: red / 255, green: green / 255, blue: blue / 255, alpha: alpha)
 }
+func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
 
-func gradient(_ path: NSBezierPath, from top: NSColor, to bottom: NSColor) {
-    NSGradient(starting: top, ending: bottom)?.draw(in: path, angle: -90)
-}
+let night = rgb(3, 7, 32), navy = rgb(17, 47, 135), interior = rgb(1, 2, 14)
+let deepBlue = rgb(20, 58, 170), blue = rgb(45, 103, 230), sky = rgb(91, 164, 248), ice = rgb(223, 239, 253), hot = rgb(240, 247, 255)
+typealias Stops = [(CGFloat, CGColor)]
 
-func line(_ points: [(CGFloat, CGFloat)], width: CGFloat, color: NSColor) {
-    let path = NSBezierPath()
-    for (index, point) in points.enumerated() {
-        let p = NSPoint(x: point.0, y: point.1)
-        if index == 0 { path.move(to: p) } else { path.line(to: p) }
+// MARK: Shapes
+
+func spark(_ center: CGPoint, _ radius: CGFloat) -> CGPath {
+    let path = CGMutablePath(), waist = radius * 0.12
+    path.move(to: p(center.x, center.y + radius))
+    for (dx, dy, cx, cy) in [(1, 0, 1, 1), (0, -1, 1, -1), (-1, 0, -1, -1), (0, 1, -1, 1)] as [(CGFloat, CGFloat, CGFloat, CGFloat)] {
+        path.addQuadCurve(to: p(center.x + dx * radius, center.y + dy * radius), control: p(center.x + cx * waist, center.y + cy * waist))
     }
-    path.lineWidth = width
-    path.lineCapStyle = .round
-    path.lineJoinStyle = .round
-    color.setStroke()
-    path.stroke()
+    path.closeSubpath()
+    return path.union(path.copy(strokingWithWidth: radius * 0.09, lineCap: .round, lineJoin: .round, miterLimit: 1))
+}
+func line(_ points: [CGPoint], _ width: CGFloat) -> CGPath {
+    let path = CGMutablePath()
+    path.addLines(between: points)
+    return path.copy(strokingWithWidth: width, lineCap: .round, lineJoin: .round, miterLimit: 1)
+}
+func dot(_ center: CGPoint, _ radius: CGFloat) -> CGPath {
+    CGPath(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2), transform: nil)
+}
+func box(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat, _ corner: CGFloat) -> CGPath {
+    CGPath(roundedRect: CGRect(x: x, y: y, width: width, height: height), cornerWidth: corner, cornerHeight: corner, transform: nil)
+}
+func corners(_ center: CGPoint, _ radius: CGFloat) -> [CGPoint] {
+    (0..<6).map { p(center.x + radius * cos(.pi / 2 - CGFloat($0) * .pi / 3), center.y + radius * sin(.pi / 2 - CGFloat($0) * .pi / 3)) }
+}
+/// A pointy-top hexagon with rounded corners, like the reference picture.
+func hexagon(_ center: CGPoint, _ radius: CGFloat, _ corner: CGFloat) -> CGPath {
+    let c = corners(center, radius), path = CGMutablePath()
+    path.move(to: p((c[5].x + c[0].x) / 2, (c[5].y + c[0].y) / 2))
+    for i in 0..<6 { path.addArc(tangent1End: c[i], tangent2End: c[(i + 1) % 6], radius: corner) }
+    path.closeSubpath()
+    return path
+}
+/// The >_ prompt around a center; scale 1 is about 300 points wide.
+func prompt(_ c: CGPoint, _ s: CGFloat) -> CGPath {
+    line([p(c.x - 128 * s, c.y + 82 * s), p(c.x - 40 * s, c.y), p(c.x - 128 * s, c.y - 82 * s)], 52 * s)
+        .union(line([p(c.x + 24 * s, c.y - 78 * s), p(c.x + 128 * s, c.y - 78 * s)], 52 * s))
 }
 
-func glow(_ color: NSColor, blur: CGFloat, _ draw: () -> Void) {
-    NSGraphicsContext.saveGraphicsState()
-    let shadow = NSShadow()
-    shadow.shadowColor = color.withAlphaComponent(0.85)
-    shadow.shadowBlurRadius = blur
-    shadow.shadowOffset = .zero
-    shadow.set()
-    draw()
-    NSGraphicsContext.restoreGraphicsState()
+// MARK: Light
+
+struct Painter {
+    let cg: CGContext, light: CGPoint
+
+    static func radial(_ cg: CGContext, _ stops: Stops, _ center: CGPoint, _ radius: CGFloat) {
+        let gradient = CGGradient(colorsSpace: sRGB, colors: stops.map(\.1) as CFArray, locations: stops.map(\.0))!
+        cg.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+    }
+    func lit(_ cg: CGContext, _ path: CGPath, _ stops: Stops) {
+        cg.saveGState()
+        cg.addPath(path)
+        cg.clip()
+        Self.radial(cg, stops, light, 760)
+        cg.restoreGState()
+    }
+    func glow(_ sigma: Double, _ alpha: CGFloat = 1, _ body: (CGContext) -> Void) {
+        let layer = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        body(layer)
+        let image = ciContext.createCGImage(CIImage(cgImage: layer.makeImage()!).applyingGaussianBlur(sigma: sigma), from: canvas, format: .RGBA8, colorSpace: sRGB)!
+        cg.saveGState()
+        cg.setBlendMode(.screen)
+        cg.setAlpha(alpha)
+        cg.draw(image, in: canvas)
+        cg.restoreGState()
+    }
+    func edge(_ path: CGPath, _ width: CGFloat) -> CGPath {
+        path.copy(strokingWithWidth: width, lineCap: .round, lineJoin: .round, miterLimit: 1)
+    }
+    /// A near-black shape lit from behind: outer glow, dark inside, light spilling in, bright edge.
+    func panel(_ path: CGPath, width: CGFloat = 11, strength: CGFloat = 1, fill: CGColor = interior) {
+        glow(44, strength) { lit($0, edge(path, 90), [(0.1, blue), (0.55, rgb(20, 58, 170, 0.8)), (0.95, rgb(20, 58, 170, 0.12))]) }
+        glow(14, strength) { lit($0, edge(path, 34), [(0.1, sky), (0.55, rgb(45, 103, 230, 0.75)), (0.95, rgb(20, 58, 170, 0.25))]) }
+        cg.addPath(path)
+        cg.setFillColor(fill)
+        cg.fillPath()
+        cg.saveGState()
+        cg.addPath(path)
+        cg.clip()
+        glow(10, strength) { lit($0, edge(path, 24), [(0.1, blue), (0.55, deepBlue), (0.95, rgb(20, 58, 170, 0.2))]) }
+        cg.restoreGState()
+        lit(cg, edge(path, width), [(0.2, ice), (0.42, sky), (0.68, blue), (0.95, rgb(24, 62, 170))])
+    }
+    func flat(_ path: CGPath, _ color: CGColor = ice) {
+        cg.addPath(path)
+        cg.setFillColor(color)
+        cg.fillPath()
+    }
+    /// A shape that gives off light itself.
+    func neon(_ path: CGPath, _ color: CGColor = hot, strength: CGFloat = 1) {
+        glow(30, strength) { $0.addPath(path.union(edge(path, 30))); $0.setFillColor(blue); $0.fillPath() }
+        glow(9, strength) { $0.addPath(path); $0.setFillColor(sky); $0.fillPath() }
+        flat(path, color)
+    }
+    /// A light tube that fades with distance from the light.
+    func tube(_ path: CGPath) {
+        glow(32) { lit($0, path.union(edge(path, 30)), [(0.1, blue), (0.95, rgb(20, 58, 170, 0.4))]) }
+        glow(10) { lit($0, path, [(0.1, sky), (0.95, deepBlue)]) }
+        lit(cg, path, [(0.1, hot), (0.35, rgb(170, 210, 252)), (0.6, sky), (0.95, blue)])
+    }
 }
 
-func draw() -> NSBitmapImageRep {
-    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-    let context = NSGraphicsContext(bitmapImageRep: rep)!
-    NSGraphicsContext.saveGraphicsState()
-    // Flip so y grows downward.
-    context.cgContext.translateBy(x: 0, y: CGFloat(size))
-    context.cgContext.scaleBy(x: 1, y: -1)
-    NSGraphicsContext.current = NSGraphicsContext(cgContext: context.cgContext, flipped: true)
-
-    // The design is a 100-unit SVG; map it onto the 824-point macOS tile.
-    let unit: CGFloat = 824 / 100
-    func p(_ x: CGFloat) -> CGFloat { 100 + x * unit }
-    let paper = NSColor(srgbRed: 0.98, green: 0.98, blue: 0.98, alpha: 1)
-
-    // Tile.
-    let tile = rounded(NSRect(x: 100, y: 100, width: 824, height: 824), 186)
-    NSGraphicsContext.saveGraphicsState()
-    let shadow = NSShadow()
-    shadow.shadowColor = NSColor.black.withAlphaComponent(0.3)
-    shadow.shadowBlurRadius = 28
-    shadow.shadowOffset = NSSize(width: 0, height: -12)
-    shadow.set()
-    paper.setFill()
-    tile.fill()
-    NSGraphicsContext.restoreGraphicsState()
-
-    // Terminal window.
-    ink.setFill()
-    rounded(NSRect(x: p(20), y: p(24), width: 60 * unit, height: 52 * unit), 12 * unit).fill()
-
-    // Prompt: chevron and cursor.
-    line([(p(33), p(40)), (p(45), p(50)), (p(33), p(60))], width: 6 * unit, color: paper)
-    line([(p(52), p(62)), (p(66), p(62))], width: 6 * unit, color: paper)
-
-    // The small slanted tick, turned -25 degrees around its middle.
-    let cg = context.cgContext
+func icon(light: CGPoint, _ body: (Painter) -> Void) -> CGImage {
+    let cg = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    let tile = box(100, 100, 824, 824, 185)
     cg.saveGState()
-    cg.translateBy(x: p(69), y: p(36))
-    cg.rotate(by: -25 * .pi / 180)
-    cg.translateBy(x: -p(69), y: -p(36))
-    paper.setFill()
-    rounded(NSRect(x: p(67.2), y: p(32), width: 3.6 * unit, height: 8 * unit), 1.8 * unit).fill()
+    cg.setShadow(offset: CGSize(width: 0, height: -12), blur: 28, color: rgb(0, 0, 0, 0.3))
+    cg.addPath(tile)
+    cg.setFillColor(night)
+    cg.fillPath()
     cg.restoreGState()
-
-    NSGraphicsContext.restoreGraphicsState()
-    return rep
+    cg.addPath(tile)
+    cg.clip()
+    Painter.radial(cg, [(0, navy), (0.4, rgb(10, 27, 88)), (0.9, night)], light, 800)
+    body(Painter(cg: cg, light: light))
+    return cg.makeImage()!
 }
 
-func png(_ rep: NSBitmapImageRep, pixels: Int) -> Data {
-    let scaled = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: scaled)
-    NSGraphicsContext.current?.imageInterpolation = .high
-    rep.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels))
-    NSGraphicsContext.restoreGraphicsState()
-    return scaled.representation(using: .png, properties: [:])!
+// MARK: The icons (the ids match AppIcons.all in Theme.swift)
+
+let middle = p(512, 512), upperRight = p(760, 740)
+let defaultIcon = "orbit"
+var icons: [String: CGImage] = [:]
+func add(_ id: String, light: CGPoint = upperRight, _ body: (Painter) -> Void) {
+    icons[id] = icon(light: light, body)
+}
+
+add("hex-prompt") { a in
+    a.panel(hexagon(middle, 318, 48), width: 13)
+    a.flat(prompt(p(512, 512), 1.12))
+}
+
+add("orbit", light: p(722, 722)) { a in
+    a.tube(a.edge(dot(middle, 297), 9).subtracting(dot(p(722, 722), 122)))
+    a.panel(dot(middle, 188), width: 12)
+    a.flat(prompt(p(512, 516), 0.82))
+    func at(_ degrees: CGFloat) -> CGPoint { p(512 + 297 * cos(degrees * .pi / 180), 512 + 297 * sin(degrees * .pi / 180)) }
+    a.neon(dot(at(160), 34), rgb(170, 210, 252), strength: 0.8)
+    a.neon(dot(at(275), 42), sky, strength: 0.7)
+    a.neon(spark(at(45), 112))
+}
+
+add("prompt-spark", light: p(655, 512)) { a in
+    a.tube(line([p(238, 684), p(398, 512), p(238, 340)], 84))
+    a.neon(spark(p(664, 512), 168))
+}
+
+add("cube") { a in
+    let c = corners(middle, 318), body = hexagon(middle, 318, 30)
+    a.panel(body, width: 13)
+    a.cg.saveGState()
+    a.cg.addPath(body)
+    a.cg.clip()
+    for (face, color) in [([c[0], c[1], middle, c[5]], rgb(38, 92, 214)), ([middle, c[1], c[2], c[3]], rgb(12, 34, 108))] {
+        let path = CGMutablePath()
+        path.addLines(between: face)
+        path.closeSubpath()
+        a.flat(path, color)
+    }
+    a.cg.restoreGState()
+    let seams = line([c[5], middle], 11).union(line([c[1], middle], 11)).union(line([c[3], middle], 11)).intersection(body)
+    a.tube(seams)
+    a.lit(a.cg, a.edge(body, 13), [(0.2, ice), (0.42, sky), (0.68, blue), (0.95, rgb(24, 62, 170))])
+    // Each face maps from a 400-point square.
+    func face(_ origin: CGPoint, _ x: CGPoint, _ y: CGPoint, _ path: CGPath) -> CGPath {
+        var map = CGAffineTransform(a: (x.x - origin.x) / 400, b: (x.y - origin.y) / 400, c: (y.x - origin.x) / 400, d: (y.y - origin.y) / 400, tx: origin.x, ty: origin.y)
+        return path.copy(using: &map)!
+    }
+    a.flat(face(c[4], c[3], c[5], prompt(p(200, 200), 0.95)))
+    var diagonal = CGAffineTransform(translationX: 200, y: 200).rotated(by: .pi / 4)
+    a.neon(face(c[5], middle, c[0], spark(.zero, 190).copy(using: &diagonal)!), strength: 0.7)
+    a.flat(face(c[3], c[2], middle, line([p(90, 280), p(310, 280)], 34).union(line([p(90, 200), p(230, 200)], 34)).union(line([p(90, 120), p(280, 120)], 34))), sky)
+}
+
+add("parallel") { a in
+    a.panel(box(382, 424, 440, 380, 76), width: 9, strength: 0.7)
+    a.panel(box(292, 334, 440, 380, 76), width: 10, strength: 0.7)
+    a.panel(box(202, 220, 470, 404, 80), width: 12)
+    a.flat(prompt(p(428, 414), 0.95))
+}
+
+// MARK: Output
+
+func png(_ image: CGImage, pixels: Int) -> Data {
+    let cg = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0, space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    cg.interpolationQuality = .high
+    cg.draw(image, in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
+    return NSBitmapImageRep(cgImage: cg.makeImage()!).representation(using: .png, properties: [:])!
 }
 
 let fileManager = FileManager.default
-let rep = draw()
+try fileManager.createDirectory(atPath: "Assets/Icons", withIntermediateDirectories: true)
+for (id, image) in icons { try png(image, pixels: 512).write(to: URL(fileURLWithPath: "Assets/Icons/\(id).png")) }
 
 let iconset = NSTemporaryDirectory() + "Hexoterm.iconset"
 try? fileManager.removeItem(atPath: iconset)
 try fileManager.createDirectory(atPath: iconset, withIntermediateDirectories: true)
 for (points, scale) in [(16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2), (256, 1), (256, 2), (512, 1), (512, 2)] {
     let name = scale == 1 ? "icon_\(points)x\(points).png" : "icon_\(points)x\(points)@2x.png"
-    try png(rep, pixels: points * scale).write(to: URL(fileURLWithPath: iconset + "/" + name))
+    try png(icons[defaultIcon]!, pixels: points * scale).write(to: URL(fileURLWithPath: iconset + "/" + name))
 }
 let iconutil = Process()
 iconutil.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
@@ -113,6 +225,6 @@ try iconutil.run()
 iconutil.waitUntilExit()
 
 if let path = CommandLine.arguments.dropFirst().first {
-    try png(rep, pixels: 512).write(to: URL(fileURLWithPath: path))
+    try png(icons[defaultIcon]!, pixels: 512).write(to: URL(fileURLWithPath: path))
 }
-print("wrote Assets/AppIcon.icns")
+print("wrote Assets/AppIcon.icns and \(icons.count) icons in Assets/Icons")

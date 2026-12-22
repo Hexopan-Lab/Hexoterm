@@ -1,9 +1,12 @@
 import Darwin
 import Foundation
+import IOKit
 
 struct SystemStats {
     /// Share of all cores that was busy since the previous sample, 0...1.
     var cpu = 0.0
+    /// How busy the graphics chip is, 0...1, for the whole Mac. Nil if the driver does not say.
+    var gpu: Double?
     var memoryUsed: UInt64 = 0
     var memoryTotal = ProcessInfo.processInfo.physicalMemory
     /// Bytes per second over Wi-Fi, Ethernet and cellular.
@@ -16,6 +19,11 @@ struct SystemStats {
 /// Whole-system load, read from the kernel's counters. One sample costs a few microseconds.
 final class SystemMonitor {
     private(set) var stats = SystemStats()
+    /// The last two minutes, oldest first, for the overview's graphs.
+    private(set) var cpuHistory: [Double] = []
+    private(set) var gpuHistory: [Double] = []
+    private(set) var memoryHistory: [Double] = []
+    private static let historyLength = 60
     private var lastTicks: (busy: UInt64, total: UInt64)?
     private var lastCounters: [String: (received: UInt32, sent: UInt32)] = [:]
     private var lastTime: TimeInterval?
@@ -24,6 +32,28 @@ final class SystemMonitor {
         sampleCPU()
         sampleMemory()
         sampleNetwork()
+        stats.gpu = Self.gpuLoad()
+        func record(_ value: Double, in history: inout [Double]) {
+            history.append(value)
+            if history.count > Self.historyLength { history.removeFirst(history.count - Self.historyLength) }
+        }
+        record(stats.cpu, in: &cpuHistory)
+        record(stats.gpu ?? 0, in: &gpuHistory)
+        record(stats.memoryFraction, in: &memoryHistory)
+    }
+
+    private static func gpuLoad() -> Double? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        var busiest: Double?
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            guard let statistics = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any],
+                  let percent = (statistics["Device Utilization %"] as? NSNumber)?.doubleValue else { continue }
+            busiest = max(busiest ?? 0, percent / 100)
+        }
+        return busiest.map { min(1, $0) }
     }
 
     private func sampleCPU() {

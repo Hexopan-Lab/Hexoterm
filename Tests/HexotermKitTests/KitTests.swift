@@ -102,6 +102,88 @@ import Testing
     }
 }
 
+@Suite struct LimitTests {
+    let now = Date(timeIntervalSince1970: 1_797_940_000)
+
+    @Test func claudeCache() throws {
+        let json = #"""
+        {"cachedUsageUtilization":{"fetchedAtMs":1797940606993,"utilization":{"five_hour":null,"seven_day":{"utilization":52},"limits":[
+        {"kind":"weekly_all","group":"weekly","percent":52,"percent_precise":51.2,"resets_at":"2026-12-25T18:00:00+00:00","scope":null},
+        {"kind":"weekly_scoped","group":"weekly","percent":33,"resets_at":"2026-12-25T18:00:00.123456+00:00","scope":{"model":{"display_name":"Fable"}}}]}}}
+        """#
+        let limits = try #require(LimitParser.claude(Data(json.utf8)))
+        #expect(limits.windows.map(\.label) == ["Weekly", "Weekly Fable"])
+        #expect(abs(limits.windows[0].used - 0.512) < 0.0001)
+        #expect(limits.windows.allSatisfy { $0.resetsAt != nil })
+        #expect(limits.tightest(at: now)?.label == "Weekly")
+        #expect(limits.windows[0].used(at: Date(timeIntervalSince1970: 1_900_000_000)) == 0)
+        #expect(LimitParser.claude(Data("{}".utf8)) == nil)
+    }
+
+    @Test func claudeWithoutLimitsList() {
+        let json = #"{"cachedUsageUtilization":{"fetchedAtMs":1,"utilization":{"five_hour":{"utilization":10,"resets_at":null},"seven_day":null}}}"#
+        #expect(LimitParser.claude(Data(json.utf8))?.windows == [LimitWindow(label: "5-hour", used: 0.1)])
+    }
+
+    @Test func codexAppServer() throws {
+        let lines = #"""
+        {"id":1,"result":{}}
+        {"method":"skills/changed","params":{}}
+        {"id":2,"result":{"rateLimits":{"primary":{"usedPercent":25,"windowDurationMins":43200,"resetsAt":1800532657},"secondary":null}}}
+        """#
+        let limits = try #require(LimitParser.codex(Data(lines.utf8), now: now))
+        #expect(limits.windows == [LimitWindow(label: "30-day", used: 0.25, resetsAt: Date(timeIntervalSince1970: 1_800_532_657))])
+        #expect(LimitParser.windowName(minutes: 300) == "5-hour")
+        #expect(LimitParser.windowName(minutes: 10_080) == "Weekly")
+        #expect(LimitParser.codex(Data("nonsense".utf8), now: now) == nil)
+    }
+
+    @Test func agyReportsWhatIsLeft() throws {
+        let json = #"""
+        {"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-22T14:43:37Z"}]},
+        {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1}]}]}}}
+        """#
+        let limits = try #require(LimitParser.agy(Data(json.utf8), now: now))
+        #expect(limits.windows.map(\.label) == ["5-hour Gemini", "Weekly Claude and GPT"])
+        #expect(limits.windows.map(\.used) == [0.25, 0])
+        #expect(limits.windows[1].resetsAt == nil)
+    }
+
+    @Test func durations() {
+        #expect(TimeFormat.short(42) == "42s")
+        #expect(TimeFormat.short(3_600 * 3 + 300) == "3h 5m")
+        #expect(TimeFormat.short(86_400 * 2 + 3_600 * 4) == "2d 4h")
+    }
+}
+
+@Suite struct ProcessTests {
+    @Test func descendantsBelongToTheirTerminal() {
+        // 10 -> 11 -> 12, 20 -> 21, and an unrelated 30.
+        let members = ProcessTree.members(of: [10, 20], parents: [10: 1, 11: 10, 12: 11, 20: 1, 21: 20, 30: 1])
+        #expect(Set(members[10] ?? []) == [10, 11, 12])
+        #expect(Set(members[20] ?? []) == [20, 21])
+    }
+
+    @Test func gitHead() {
+        #expect(GitHead.parse(head: "ref: refs/heads/feature/x\n") == "feature/x")
+        #expect(GitHead.parse(head: String(repeating: "a", count: 40)) == "aaaaaaa")
+        #expect(GitHead.parse(head: "") == nil)
+    }
+
+    @Test func resumeCommands() {
+        #expect(AgentCommand.resume("claude", last: true) == "claude --continue")
+        #expect(AgentCommand.resume("codex", last: true) == "codex resume --last")
+        #expect(AgentCommand.resume("kimi", last: true) == "kimi")
+    }
+
+    @Test func panesFromOlderFiles() throws {
+        let old = try JSONDecoder().decode(SavedPane.self, from: Data(#"{"agent":true,"cwd":"/tmp"}"#.utf8))
+        #expect(old.agent && old.agentName == nil)
+        let plain = try JSONDecoder().decode(SavedPane.self, from: Data(#"{"cwd":"/tmp"}"#.utf8))
+        #expect(!plain.agent)
+    }
+}
+
 @Suite struct MiscTests {
     @Test func fuzzy() {
         #expect(Fuzzy.score("hx", in: "Hexoterm") != nil)
@@ -125,13 +207,18 @@ import Testing
         let tab = SavedTab(tree: tree, panes: [pane: SavedPane(cwd: "/tmp"), other: SavedPane(cwd: "/")], activePane: other)
         state.projects = [SavedProject(name: "demo", path: "/tmp", tabs: [tab])]
         state.fontSize = 15
+        state.theme = "dracula"
+        state.icon = "cube"
+        state.showActivityLine = false
         let decoded = try JSONDecoder().decode(SavedState.self, from: JSONEncoder().encode(state))
         #expect(decoded == state)
         #expect(decoded.projects[0].tabs[0].panesByID[pane]?.cwd == "/tmp")
 
         let sparse = try JSONDecoder().decode(SavedState.self, from: Data(#"{"fontSize": 500, "agentCommand": "ignored"}"#.utf8))
         #expect(sparse.fontSize == 32)
-        #expect(sparse.theme == "black")
+        #expect(sparse.theme == "hexo-blue")
+        #expect(sparse.icon == "orbit")
+        #expect(sparse.showActivityLine)
         #expect(sparse.projects.isEmpty)
     }
 

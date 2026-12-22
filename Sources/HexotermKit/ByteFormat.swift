@@ -9,6 +9,12 @@ public enum ByteFormat {
         return String(format: "%.2f GB/s", value / 1_000_000_000)
     }
 
+    /// Memory in at most four characters and a unit: "85 MB", "1.4 GB".
+    public static func memory(_ bytes: UInt64) -> String {
+        let megabytes = Double(bytes) / 1_048_576
+        return megabytes < 1000 ? "\(Int(megabytes.rounded())) MB" : String(format: "%.1f GB", megabytes / 1024)
+    }
+
     /// Memory in binary gigabytes, as Activity Monitor shows it: "18.2 GB".
     public static func gigabytes(_ bytes: UInt64) -> String {
         String(format: "%.1f GB", Double(bytes) / 1_073_741_824)

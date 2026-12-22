@@ -96,10 +96,16 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
     let terminal: HexTerminalView
     private let header = PaneHeaderView()
     private let dimmer = PassthroughView()
+    private let activityLine = ActivityLineView()
 
     private(set) var title = ""
     private(set) var cwd: String
     private(set) var status: PaneStatus = .shell
+    /// When the status last changed, for "working for 12m".
+    private(set) var statusSince = Date()
+    /// CPU and memory of the shell and everything started from it.
+    var usage = ProcessUsage()
+    var shellPID: pid_t { exited ? 0 : terminal.process?.shellPid ?? 0 }
     private(set) var isAgent = false
     private(set) var foregroundName: String?
     private(set) var exited = false
@@ -113,6 +119,13 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
             header.isHidden = !showsHeader
             needsLayout = true
         }
+    }
+
+    var showsActivityLine = true { didSet { refreshActivityLine() } }
+
+    /// The line moves while a program runs or an agent works, and rests while an agent waits for you.
+    private func refreshActivityLine() {
+        activityLine.isRunning = showsActivityLine && window != nil && (status == .running || status == .working)
     }
 
     var isActivePane = true {
@@ -129,10 +142,11 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
     private var bellPending = false
     private var samples = 0
     private var lastGroup: pid_t = 0
-    private var metalAttempted = false
+    private var rendererRelease: Task<Void, Never>?
     private let shellName: String
 
-    init(id: UUID, cwd: String, font: NSFont, fontSmoothing: Bool) {
+    /// The command is typed into the shell once it is ready, so quitting the agent leaves you at a prompt.
+    init(id: UUID, cwd: String, font: NSFont, fontSmoothing: Bool, command: String? = nil) {
         self.id = id
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: cwd, isDirectory: &isDirectory) && isDirectory.boolValue
@@ -165,6 +179,7 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
 
         dimmer.isHidden = true
         addSubview(dimmer)
+        addSubview(activityLine)
 
         let counter = counter
         terminal.setProcessOutputHandler { counter.bump() }
@@ -175,6 +190,23 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
             execName: "-" + shellName,
             currentDirectory: self.cwd
         )
+        if let command { type(command, whenQuiet: counter) }
+    }
+
+    /// Waits until the shell has printed its prompt and gone quiet (at most 5 s), then enters the command.
+    private func type(_ command: String, whenQuiet counter: OutputCounter) {
+        Task { [weak self] in
+            var last: UInt64 = 0, quiet = 0
+            for _ in 0..<50 {
+                try? await Task.sleep(for: .milliseconds(100))
+                let count = counter.value
+                quiet = count > 0 && count == last ? quiet + 1 : 0
+                last = count
+                if quiet >= 3 { break }
+            }
+            guard let self, !exited else { return }
+            terminal.send(txt: command + "\r")
+        }
     }
 
     @available(*, unavailable)
@@ -211,18 +243,38 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         header.frame = NSRect(x: 0, y: 0, width: bounds.width, height: Self.headerHeight)
         terminal.frame = NSRect(x: 8, y: top + 6, width: max(0, bounds.width - 12), height: max(0, bounds.height - top - 10))
         dimmer.frame = bounds
+        activityLine.frame = NSRect(x: 0, y: 0, width: bounds.width, height: ActivityLineView.height)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil, !metalAttempted else { return }
-        metalAttempted = true
-        if ProcessInfo.processInfo.environment["HEXOTERM_NO_METAL"] == nil {
+        refreshActivityLine()
+        rendererRelease?.cancel()
+        rendererRelease = nil
+        guard window != nil else {
+            releaseRendererSoon()
+            return
+        }
+        if ProcessInfo.processInfo.environment["HEXOTERM_NO_METAL"] == nil, !terminal.isUsingMetalRenderer {
             try? terminal.setUseMetal(true)
             terminal.nativeBackgroundColor = NSColor.clear
         }
         if ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT"] != nil {
             terminal.suspendsRenderingWhenNotVisible = false
+        }
+    }
+
+    /// A terminal that is off screen keeps about 40 MB of frame buffers for nothing. Give them back after a while;
+    /// the wait keeps quick switching between tabs instant. The text itself is not affected.
+    private func releaseRendererSoon() {
+        guard !exited, terminal.isUsingMetalRenderer else { return }
+        rendererRelease = Task { [weak self] in
+            for _ in 0..<5 {
+                try? await Task.sleep(for: .seconds(8))
+                guard !Task.isCancelled, let self, window == nil, !exited else { return }
+                // Fails while a frame is being drawn; then try again.
+                if (try? terminal.setUseMetal(false)) != nil { return }
+            }
         }
     }
 
@@ -236,6 +288,7 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         terminal.caretColor = Theme.cursor
         terminal.selectedTextBackgroundColor = Theme.selection
         terminal.updateColorScheme(Theme.isDark ? .dark : .light)
+        activityLine.applyTheme()
         header.needsDisplay = true
     }
 
@@ -352,7 +405,9 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         bellPending = false
         if next != status {
             status = next
+            statusSince = Date()
             changed = true
+            refreshActivityLine()
         }
         if slow, let live = ProcInfo.currentDirectory(of: shell), live != cwd {
             cwd = live

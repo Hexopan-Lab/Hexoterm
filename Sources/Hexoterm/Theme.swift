@@ -34,14 +34,28 @@ struct Palette {
     /// The 16 ANSI colors.
     var ansi: [UInt32]
 
-    /// Black is the default; the others are dark themes with their own tints.
+    /// The first one is the default; all are dark themes with their own tints.
     static let all: [Palette] = [
+        Palette(
+            id: SavedState.defaultTheme, name: "Hexo Blue",
+            background: 0x040A26, foreground: 0xD6E4FA, chrome: 0x040A26, sidebar: 0x030719, card: 0x0B1638, border: 0x14245A,
+            text: 0xE6F0FE, textDim: 0x8CA3CC, textFaint: 0x5A6E9C, accent: 0x5BA4F8, cursor: 0x86C0FF, selection: 0x163A8C,
+            ansi: [0x0C1633, 0xFF6B8B, 0x5FE3B0, 0xFFCB6B, 0x5B9DFF, 0xA78BFA, 0x5CD6FF, 0xB9CBEA,
+                   0x6076AD, 0xFF8FA8, 0x8BF2CB, 0xFFDD94, 0x8ABBFF, 0xC4B0FF, 0x94E6FF, 0xF0F7FF]
+        ),
         Palette(
             id: "black", name: "Black",
             background: 0x000000, foreground: 0xE6E6E6, chrome: 0x000000, sidebar: 0x000000, card: 0x161616, border: 0x1C1C1C,
             text: 0xEDEDED, textDim: 0x9A9A9A, textFaint: 0x636363, accent: 0xD0D0D0, cursor: 0xFFFFFF, selection: 0x3A3A3A,
             ansi: [0x1A1B26, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xA9B1D6,
                    0x414868, 0xFF899D, 0xB9F27C, 0xFFC777, 0x8DB0FF, 0xC7A9FF, 0xA4DAFF, 0xC0CAF5]
+        ),
+        Palette(
+            id: "hologram", name: "Hologram",
+            background: 0x05070D, foreground: 0xD6E6F5, chrome: 0x05070D, sidebar: 0x05070D, card: 0x0E1420, border: 0x1A2436,
+            text: 0xE4F1FF, textDim: 0x8FA6C0, textFaint: 0x566B85, accent: 0x3DE8FF, cursor: 0x3DE8FF, selection: 0x1C3A55,
+            ansi: [0x111827, 0xFF5C8A, 0x4DF0B4, 0xFFC45C, 0x4FA8FF, 0xA77BFF, 0x3DE8FF, 0xB8CCE0,
+                   0x3A4A63, 0xFF85A8, 0x85FFD0, 0xFFD98A, 0x85C4FF, 0xC5A6FF, 0x8CF3FF, 0xF0F8FF]
         ),
         Palette(
             id: "midnight-blue", name: "Midnight",
@@ -107,6 +121,7 @@ enum Theme {
     static var textDim: NSColor { NSColor(hex: current.textDim) }
     static var textFaint: NSColor { NSColor(hex: current.textFaint) }
     static var accent: NSColor { NSColor(hex: current.accent) }
+    static var destructive: NSColor { NSColor(hex: current.ansi[1]) }
     static var cursor: NSColor { NSColor(hex: current.cursor) }
     static var selection: NSColor { NSColor(hex: current.selection) }
     static var hover: NSColor { (isDark ? NSColor.white : NSColor.black).withAlphaComponent(isDark ? 0.05 : 0.04) }
@@ -136,16 +151,48 @@ enum Theme {
         }
     }
 
+    /// Meters turn amber and then red as they fill up.
+    static func meter(_ fraction: Double) -> NSColor {
+        fraction >= 0.9 ? NSColor(hex: current.ansi[1]) : fraction >= 0.75 ? color(for: .attention) : NSColor(hex: current.ansi[6])
+    }
+
+    static func digits(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
+        NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+    }
+
     static func ui(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
         NSFont.systemFont(ofSize: size, weight: weight)
     }
 }
 
-/// The Dock icon, for runs outside the app bundle (inside it macOS uses AppIcon.icns itself).
+/// The app icons to choose from; scripts/make-icons.swift draws them.
 enum AppIcons {
-    static func apply() {
-        guard let url = Resources.directory("AppIcon.icns"), let image = NSImage(contentsOf: url) else { return }
+    static let all: [(id: String, name: String)] = [
+        (SavedState.defaultIcon, "Agent Orbit"),
+        ("hex-prompt", "Hex Prompt"),
+        ("prompt-spark", "Prompt Spark"),
+        ("cube", "Hex Cube"),
+        ("parallel", "Parallel Sessions"),
+    ]
+
+    static func known(_ id: String) -> String { all.contains { $0.id == id } ? id : SavedState.defaultIcon }
+
+    static func image(_ id: String) -> NSImage? {
+        Resources.directory("Icons/\(id).png").flatMap(NSImage.init(contentsOf:))
+    }
+
+    /// Shows the icon in the Dock now, and on the app itself so that it stays after quitting.
+    static func apply(_ id: String, chosenNow: Bool = false) {
+        guard let image = image(id) else { return }
         NSApp.applicationIconImage = image
+        let bundle = Bundle.main.bundlePath
+        guard bundle.hasSuffix(".app") else { return }
+        // macOS keeps a custom icon in a file named "Icon\r". An update of the app removes it, so put it back at launch.
+        let stamped = FileManager.default.fileExists(atPath: bundle + "/Icon\r")
+        let custom = id != SavedState.defaultIcon
+        if chosenNow || stamped != custom {
+            NSWorkspace.shared.setIcon(custom ? image : nil, forFile: bundle)
+        }
     }
 }
 

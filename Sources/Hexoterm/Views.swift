@@ -46,6 +46,37 @@ enum Draw {
         NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)).fill()
     }
 
+    static func bar(_ fraction: Double, in track: NSRect, color: NSColor? = nil) {
+        let radius = track.height / 2
+        Theme.selected.setFill()
+        NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
+        let clamped = min(max(fraction, 0), 1)
+        guard clamped > 0 else { return }
+        (color ?? Theme.meter(clamped)).setFill()
+        NSBezierPath(roundedRect: NSRect(x: track.minX, y: track.minY, width: max(track.height, track.width * clamped), height: track.height), xRadius: radius, yRadius: radius).fill()
+    }
+
+    static func checkbox(_ checked: Bool, center: NSPoint) {
+        let box = NSBezierPath(roundedRect: NSRect(x: center.x - 7, y: center.y - 7, width: 14, height: 14), xRadius: 4, yRadius: 4)
+        guard checked else {
+            Theme.textDim.setStroke()
+            box.lineWidth = 1.2
+            box.stroke()
+            return
+        }
+        Theme.accent.setFill()
+        box.fill()
+        let mark = NSBezierPath()
+        mark.move(to: NSPoint(x: center.x - 3.5, y: center.y + 0.5))
+        mark.line(to: NSPoint(x: center.x - 1, y: center.y + 3))
+        mark.line(to: NSPoint(x: center.x + 3.5, y: center.y - 3))
+        mark.lineWidth = 1.8
+        mark.lineCapStyle = .round
+        mark.lineJoinStyle = .round
+        Theme.sidebar.setStroke()
+        mark.stroke()
+    }
+
     static func closeGlyph(in rect: NSRect, color: NSColor) {
         let path = NSBezierPath()
         let inset = rect.insetBy(dx: rect.width / 2 - 3.5, dy: rect.height / 2 - 3.5)
@@ -67,6 +98,8 @@ final class HoverButton: FlippedView {
     var font = Theme.ui(12, .medium)
     var alignment: NSTextAlignment = .center
     var filled = false
+    /// Replaces the usual text color, for a button that removes something.
+    var tint: NSColor? { didSet { needsDisplay = true } }
     var onClick: (() -> Void)?
     /// When set, the button shows this menu instead of calling onClick on a right click.
     var menuProvider: (() -> NSMenu)?
@@ -110,7 +143,7 @@ final class HoverButton: FlippedView {
         let lineHeight = ceil(font.ascender - font.descender)
         let y = ((bounds.height - lineHeight) / 2).rounded()
         let inset: CGFloat = alignment == .center ? 2 : 10
-        Draw.text(title, in: NSRect(x: inset, y: y, width: bounds.width - inset * 2, height: lineHeight + 2), font: font, color: hovered ? Theme.text : Theme.textDim, alignment: alignment)
+        Draw.text(title, in: NSRect(x: inset, y: y, width: bounds.width - inset * 2, height: lineHeight + 2), font: font, color: tint ?? (hovered ? Theme.text : Theme.textDim), alignment: alignment)
         if !detail.isEmpty {
             Draw.text(detail, in: NSRect(x: inset, y: y, width: bounds.width - inset * 2, height: lineHeight + 2), font: font, color: Theme.textFaint, alignment: .right)
         }
@@ -148,6 +181,11 @@ enum Prompt {
     }
 
     static func confirm(title: String, message: String, action: String) -> Bool {
+        if ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT"] != nil {
+            // Diagnostics: nobody is there to answer.
+            print("confirmed:", title, message.replacingOccurrences(of: "\n", with: " "))
+            return true
+        }
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message

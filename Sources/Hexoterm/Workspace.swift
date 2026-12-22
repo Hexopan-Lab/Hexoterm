@@ -42,6 +42,7 @@ final class Project {
     var path: String
     var tabs: [Tab] = []
     var activeTabIndex = 0
+    var branch: String?
 
     init(id: UUID = UUID(), name: String, path: String) {
         self.id = id
@@ -89,7 +90,32 @@ final class WorkspaceStore: TerminalPaneDelegate {
         }
     }
     let monitor = SystemMonitor()
-    private(set) var themeID = "black"
+    let limits = LimitsMonitor()
+    private let sampler = ProcessSampler()
+    private var samplingProcesses = false
+    /// The agents installed on this Mac that can be started with one click.
+    let installedAgents = LimitsMonitor.agents.filter { CommandLineTool.locate($0) != nil }
+    var showLimits = true {
+        didSet {
+            if !showLimits { limits.clear() }
+            scheduleSave()
+            onChange?(.structure)
+        }
+    }
+    var resumeAgents = false { didSet { scheduleSave() } }
+    private var agentCommand = "claude"
+    /// Agents already continued since launch, by folder: only the first may take the folder's latest conversation.
+    private var resumed: Set<String> = []
+    /// The overview of all agents is shown in place of the terminals.
+    private(set) var overviewShown = false
+    private(set) var themeID = SavedState.defaultTheme
+    private(set) var iconID = SavedState.defaultIcon
+    var showActivityLine = true {
+        didSet {
+            allPanes.forEach { $0.showsActivityLine = showActivityLine }
+            scheduleSave()
+        }
+    }
     private(set) var transparency = 0.7
     private(set) var blurRadius = 30.0
     var shiftTabSwitchesTabs = true { didSet { scheduleSave() } }
@@ -112,6 +138,7 @@ final class WorkspaceStore: TerminalPaneDelegate {
         stateURL = directory.appendingPathComponent("state.json")
         Self.migrateOldState(to: stateURL)
         load()
+        limits.onChange = { [weak self] in self?.onChange?(.status) }
     }
 
     /// The app was briefly called Hexopan; bring its projects along the first time Hexoterm runs.
@@ -157,7 +184,12 @@ final class WorkspaceStore: TerminalPaneDelegate {
         sidebarHidden = state.sidebarHidden
         optionAsMeta = state.optionAsMeta
         showMonitor = state.showMonitor
+        showLimits = state.showLimits
+        resumeAgents = state.resumeAgents
+        agentCommand = state.agentCommand
         themeID = Palette.named(state.theme).id
+        iconID = AppIcons.known(state.icon)
+        showActivityLine = state.showActivityLine
         Theme.current = Palette.named(themeID)
         transparency = state.transparency
         blurRadius = state.blurRadius
@@ -174,12 +206,9 @@ final class WorkspaceStore: TerminalPaneDelegate {
             project.activeTabIndex = min(max(0, saved.activeTab), max(0, project.tabs.count - 1))
             return project
         }
-        if projects.isEmpty {
-            let home = Project(name: "Home", path: NSHomeDirectory())
-            projects = [home]
-            addTab(to: home)
-        }
+        addHomeIfEmpty()
         activeProjectID = projects.contains { $0.id == state.activeProject } ? state.activeProject : projects.first?.id
+        openTerminalIfNone()
         saveTask?.cancel()
     }
 
@@ -192,7 +221,12 @@ final class WorkspaceStore: TerminalPaneDelegate {
         state.sidebarHidden = sidebarHidden
         state.optionAsMeta = optionAsMeta
         state.showMonitor = showMonitor
+        state.showLimits = showLimits
+        state.resumeAgents = resumeAgents
+        state.agentCommand = agentCommand
         state.theme = themeID
+        state.icon = iconID
+        state.showActivityLine = showActivityLine
         state.transparency = transparency
         state.blurRadius = blurRadius
         state.shiftTabSwitchesTabs = shiftTabSwitchesTabs
@@ -200,7 +234,7 @@ final class WorkspaceStore: TerminalPaneDelegate {
         state.projects = projects.map { project in
             let tabs = project.tabs.map { tab in
                 var panes = tab.saved
-                for (id, pane) in tab.panes { panes[id] = SavedPane(cwd: pane.cwd) }
+                for (id, pane) in tab.panes { panes[id] = SavedPane(cwd: pane.cwd, agentName: pane.agentName) }
                 return SavedTab(id: tab.id, name: tab.name, tree: tab.tree, panes: panes, activePane: tab.activePane)
             }
             return SavedProject(id: project.id, name: project.name, path: project.path, tabs: tabs, activeTab: project.activeTabIndex)
@@ -231,6 +265,7 @@ final class WorkspaceStore: TerminalPaneDelegate {
 
     func startSampling() {
         monitor.sample()
+        sampleProcesses()
         samplingTask?.cancel()
         samplingTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -263,18 +298,49 @@ final class WorkspaceStore: TerminalPaneDelegate {
             NSApp.dockTile.badgeLabel = attentionCount > 0 ? "\(attentionCount)" : nil
             if newAttention, !appActive { NSApp.requestUserAttention(.informationalRequest) }
         }
-        let monitoring = showMonitor && slow
+        let monitoring = (showMonitor || overviewShown) && slow
         if monitoring { monitor.sample() }
+        if slow { sampleProcesses() }
+        if slow, showLimits { limits.refreshIfDue() }
         if changed || anyWorking || monitoring { onChange?(.status) }
         // Working directories and agent flags drift; keep the saved copy reasonably fresh.
         if sampleCount % 60 == 0 { saveNow() }
     }
 
+    /// Per-terminal CPU and memory every time, git branches every fifth time (10 s).
+    private func sampleProcesses() {
+        guard !samplingProcesses else { return }
+        samplingProcesses = true
+        let roots = allPanes.map(\.shellPID).filter { $0 > 0 }
+        let paths = sampleCount % 20 == 0 ? projects.map(\.path) : []
+        Task {
+            let usage = await sampler.sample(roots: roots)
+            for pane in allPanes { if let value = usage[pane.shellPID] { pane.usage = value } }
+            if !paths.isEmpty {
+                let branches = await sampler.branches(at: paths)
+                for project in projects { project.branch = branches[project.path] }
+            }
+            samplingProcesses = false
+        }
+    }
+
+    // MARK: Overview
+
+    func toggleOverview() { setOverview(!overviewShown) }
+
+    func setOverview(_ shown: Bool) {
+        guard overviewShown != shown else { return }
+        overviewShown = shown
+        if shown, showLimits { limits.refreshIfDue(maxAge: 60) }
+        changed()
+    }
+
     // MARK: Panes
 
-    private func makePane(id: UUID, cwd: String) -> TerminalPane {
-        let pane = TerminalPane(id: id, cwd: cwd, font: font, fontSmoothing: fontSmoothing)
+    private func makePane(id: UUID, cwd: String, command: String? = nil) -> TerminalPane {
+        let pane = TerminalPane(id: id, cwd: cwd, font: font, fontSmoothing: fontSmoothing, command: command)
         pane.terminal.optionAsMetaKey = optionAsMeta
+        pane.showsActivityLine = showActivityLine
         pane.delegate = self
         return pane
     }
@@ -284,7 +350,12 @@ final class WorkspaceStore: TerminalPaneDelegate {
         guard !tab.isLive else { return }
         for id in tab.tree.leaves {
             let saved = tab.saved[id] ?? SavedPane(cwd: project.path)
-            tab.panes[id] = makePane(id: id, cwd: saved.cwd)
+            var command: String?
+            if resumeAgents, saved.agent {
+                let agent = saved.agentName ?? agentCommand
+                command = AgentCommand.resume(agent, last: resumed.insert(agent + "\n" + saved.cwd).inserted)
+            }
+            tab.panes[id] = makePane(id: id, cwd: saved.cwd, command: command)
         }
         tab.saved = [:]
     }
@@ -297,6 +368,17 @@ final class WorkspaceStore: TerminalPaneDelegate {
 
     // MARK: Projects
 
+    /// There is always a project: without any, a terminal in your home folder.
+    private func addHomeIfEmpty() {
+        if projects.isEmpty { projects = [Project(name: "Home", path: NSHomeDirectory())] }
+    }
+
+    /// Gives the active project a terminal if it has none. Only for launching and switching projects: closing the last
+    /// terminal must not start another, or a shell that quits at once would be restarted forever.
+    private func openTerminalIfNone() {
+        if let project = activeProject, project.tabs.isEmpty { addTab(to: project) }
+    }
+
     func addProject(path: String) {
         let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
         if let existing = projects.first(where: { $0.path == standardized }) {
@@ -304,15 +386,19 @@ final class WorkspaceStore: TerminalPaneDelegate {
             return
         }
         let project = Project(name: (standardized as NSString).lastPathComponent, path: standardized)
+        project.branch = GitHead.branch(at: standardized)
         projects.append(project)
         addTab(to: project)
+        overviewShown = false
         activeProjectID = project.id
         changed()
     }
 
     func selectProject(_ project: Project) {
-        guard activeProjectID != project.id else { return }
+        guard activeProjectID != project.id || overviewShown || project.tabs.isEmpty else { return }
+        overviewShown = false
         activeProjectID = project.id
+        openTerminalIfNone()
         changed()
     }
 
@@ -335,12 +421,18 @@ final class WorkspaceStore: TerminalPaneDelegate {
         changed()
     }
 
-    func removeProject(_ project: Project) {
-        guard let index = projects.firstIndex(where: { $0 === project }) else { return }
-        project.livePanes.forEach { $0.terminate() }
-        projects.remove(at: index)
-        if activeProjectID == project.id {
-            activeProjectID = projects.isEmpty ? nil : projects[min(index, projects.count - 1)].id
+    func removeProjects(_ ids: Set<UUID>) {
+        let removed = projects.filter { ids.contains($0.id) }
+        guard !removed.isEmpty else { return }
+        let activeIndex = projects.firstIndex { $0.id == activeProjectID } ?? 0
+        // The next project that stays takes over, or else the one before.
+        let successor = projects[activeIndex...].first { !ids.contains($0.id) } ?? projects[..<activeIndex].last { !ids.contains($0.id) }
+        removed.flatMap(\.livePanes).forEach { $0.terminate() }
+        projects.removeAll { ids.contains($0.id) }
+        addHomeIfEmpty()
+        if !projects.contains(where: { $0.id == activeProjectID }) {
+            activeProjectID = (successor ?? projects.first)?.id
+            openTerminalIfNone()
         }
         changed()
     }
@@ -348,24 +440,27 @@ final class WorkspaceStore: TerminalPaneDelegate {
     // MARK: Tabs
 
     @discardableResult
-    private func addTab(to project: Project, cwd: String? = nil) -> Tab {
+    private func addTab(to project: Project, cwd: String? = nil, command: String? = nil) -> Tab {
         let paneID = UUID()
         let tab = Tab(tree: .leaf(paneID), saved: [:], activePane: paneID)
-        tab.panes[paneID] = makePane(id: paneID, cwd: cwd ?? project.path)
+        tab.panes[paneID] = makePane(id: paneID, cwd: cwd ?? project.path, command: command)
         let index = project.tabs.isEmpty ? 0 : min(project.activeTabIndex + 1, project.tabs.count)
         project.tabs.insert(tab, at: index)
         project.activeTabIndex = index
         return tab
     }
 
-    func newTab() {
+    /// Opens a tab in the active project, starting the given agent in it if there is one.
+    func newTab(running command: String? = nil) {
         guard let project = activeProject else { return }
-        addTab(to: project)
+        overviewShown = false
+        addTab(to: project, command: command)
         changed()
     }
 
     func selectTab(_ index: Int) {
-        guard let project = activeProject, project.tabs.indices.contains(index), project.activeTabIndex != index else { return }
+        guard let project = activeProject, project.tabs.indices.contains(index), project.activeTabIndex != index || overviewShown else { return }
+        overviewShown = false
         project.activeTabIndex = index
         changed()
     }
@@ -400,6 +495,7 @@ final class WorkspaceStore: TerminalPaneDelegate {
             newTab()
             return
         }
+        overviewShown = false
         let id = UUID()
         tab.tree = tab.tree.inserting(id, beside: current.id, axis: axis)
         tab.panes[id] = makePane(id: id, cwd: current.cwd)
@@ -460,6 +556,7 @@ final class WorkspaceStore: TerminalPaneDelegate {
 
     func reveal(_ pane: TerminalPane) {
         guard let (project, tab) = location(of: pane), let index = project.tabs.firstIndex(where: { $0 === tab }) else { return }
+        overviewShown = false
         activeProjectID = project.id
         project.activeTabIndex = index
         if tab.activePane != pane.id { tab.zoomed = false }
@@ -501,6 +598,12 @@ final class WorkspaceStore: TerminalPaneDelegate {
         Theme.current = palette
         allPanes.forEach { $0.applyTheme() }
         onChange?(.theme)
+        scheduleSave()
+    }
+
+    func setIcon(_ id: String) {
+        iconID = AppIcons.known(id)
+        AppIcons.apply(iconID, chosenNow: true)
         scheduleSave()
     }
 
@@ -585,10 +688,25 @@ final class WorkspaceStore: TerminalPaneDelegate {
         closeTab(tab)
     }
 
-    func requestRemove(_ project: Project) {
-        let live = project.livePanes.count
-        let detail = live > 0 ? "Its \(live) terminal\(live == 1 ? "" : "s") will be closed. " : ""
-        guard Prompt.confirm(title: "Remove \(project.name) from Hexoterm?", message: detail + "Nothing on disk is deleted.", action: "Remove") else { return }
-        removeProject(project)
+    func requestRemove(_ project: Project) { requestRemove([project]) }
+
+    /// Asks once for all of them. Returns whether they were removed.
+    @discardableResult
+    func requestRemove(_ removed: [Project]) -> Bool {
+        guard let first = removed.first else { return false }
+        let panes = removed.flatMap(\.livePanes)
+        let busy = panes.count { $0.status != .shell }
+        var detail = ""
+        if removed.count > 1 {
+            detail = removed.prefix(8).map(\.name).joined(separator: ", ") + (removed.count > 8 ? " and \(removed.count - 8) more" : "") + "\n\n"
+        }
+        if !panes.isEmpty {
+            detail += "\(panes.count) open terminal\(panes.count == 1 ? "" : "s") will be closed"
+            detail += busy > 0 ? ", \(busy) of them still running something. " : ". "
+        }
+        let title = removed.count == 1 ? "Remove \(first.name) from Hexoterm?" : "Remove \(removed.count) projects from Hexoterm?"
+        guard Prompt.confirm(title: title, message: detail + "Nothing on disk is deleted.", action: "Remove") else { return false }
+        removeProjects(Set(removed.map(\.id)))
+        return true
     }
 }

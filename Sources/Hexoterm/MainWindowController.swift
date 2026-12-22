@@ -5,10 +5,11 @@ import HexotermKit
 final class MainWindowController: NSWindowController, NSWindowDelegate {
     let store: WorkspaceStore
     private let root = RootView()
-    private let sidebar: SidebarView
+    let sidebar: SidebarView
     private let tabBar: TabBarView
     private let content = FlippedView()
     private let emptyState = EmptyStateView()
+    private let overview: OverviewView
     private let resizeHandle = SidebarResizeHandle()
     private var palette: PaletteView?
     private weak var shownContainer: NSView?
@@ -17,6 +18,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         self.store = store
         sidebar = SidebarView(store: store)
         tabBar = TabBarView(store: store)
+        overview = OverviewView(store: store)
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1360, height: 860),
@@ -48,6 +50,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         emptyState.onNewTab = { [weak store] in store?.newTab() }
         emptyState.onAddProject = { [weak self] in self?.addProject() }
         sidebar.onGoTo = { [weak self] in self?.showPalette() }
+        sidebar.onOverview = { [weak store] in store?.toggleOverview() }
         sidebar.onAddProject = { [weak self] in self?.addProject() }
         resizeHandle.onDrag = { [weak self] x in
             guard let self else { return }
@@ -134,7 +137,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         sidebar.reload()
         tabBar.reload()
         let wanted: NSView
-        if let tab = store.activeTab {
+        if store.overviewShown {
+            overview.reload()
+            wanted = overview
+        } else if let tab = store.activeTab {
             tab.container.store = store
             tab.container.reload()
             wanted = tab.container
@@ -154,13 +160,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func refreshStatus() {
+        // Nobody sees a covered or minimized window; it catches up when it comes back.
+        guard isVisible else { return }
         sidebar.refreshStatus()
         tabBar.refreshStatus()
+        if store.overviewShown { overview.refresh() }
     }
+
+    private var isVisible: Bool {
+        window?.occlusionState.contains(.visible) == true || ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT"] != nil
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) { refreshStatus() }
 
     func focusActivePane() {
         guard palette == nil, let window else { return }
-        if let pane = store.activePane {
+        if store.overviewShown {
+            window.makeFirstResponder(overview.focusTarget)
+        } else if let pane = store.activePane {
             if window.firstResponder !== pane.terminal { window.makeFirstResponder(pane.terminal) }
         } else {
             window.makeFirstResponder(nil)
@@ -224,6 +241,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self?.store.selectProject(project)
             })
         }
+        items.append(PaletteItem(title: "Overview", subtitle: "⌘O", status: nil) { [weak self] in self?.store.setOverview(true) })
+        for (index, agent) in store.installedAgents.enumerated() {
+            items.append(PaletteItem(title: "New Tab with \(agent)", subtitle: "⌥⌘\(index + 1)", status: nil) { [weak self] in self?.store.newTab(running: agent) })
+        }
         items.append(PaletteItem(title: "New Tab", subtitle: "⌘T", status: nil) { [weak self] in self?.store.newTab() })
         items.append(PaletteItem(title: "Add Project…", subtitle: "⌘N", status: nil) { [weak self] in self?.addProject() })
         return items
@@ -245,6 +266,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard let view = window?.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
         view.cacheDisplay(in: view.bounds, to: bitmap)
         try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+    }
+
+    /// Clicks the view at a point given in top-left window coordinates; used by the diagnostics.
+    func click(x: CGFloat, y: CGFloat) {
+        guard let window, let frameView = window.contentView?.superview else { return }
+        let point = NSPoint(x: x, y: frameView.bounds.height - y)
+        guard let view = frameView.hitTest(point) else { return }
+        func event(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+        }
+        if let down = event(.leftMouseDown) { view.mouseDown(with: down) }
+        if let up = event(.leftMouseUp) { view.mouseUp(with: up) }
     }
 
     /// Names the view that would receive a click at a point given in top-left window coordinates.
@@ -327,6 +360,9 @@ private final class EmptyStateView: FlippedView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        // The window itself is clear, so without this the desktop would show through at full strength.
+        Theme.terminalFill.setFill()
+        bounds.fill()
         let message = hasProject ? "No terminals open in this project" : "Add a project folder to get started"
         Draw.text(message, in: NSRect(x: 0, y: bounds.height / 2 - 30, width: bounds.width, height: 20), font: Theme.ui(14), color: Theme.textDim, alignment: .center)
     }

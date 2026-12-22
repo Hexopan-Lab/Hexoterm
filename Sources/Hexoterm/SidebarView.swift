@@ -8,19 +8,31 @@ final class SidebarView: FlippedView {
     var onAddProject: (() -> Void)?
 
     private let goToButton = HoverButton(title: "Go to…")
+    var onOverview: (() -> Void)?
+
+    private let overviewButton = HoverButton(title: "Overview")
     private let addButton = HoverButton(title: "+")
+    private let selectButton = HoverButton(title: "Select")
+    private let allButton = HoverButton(title: "All")
+    private let removeButton = HoverButton(title: "")
+    /// The projects ticked for removal, or nil when the rows have no checkboxes.
+    private(set) var ticked: Set<UUID>?
+    private let footer: MetersView
     private let scrollView = NSScrollView()
     private let agents: AgentsPanelView
     private let list = FlippedView()
     private var rows: [ProjectRowView] = []
+    /// The project last scrolled to, so that reloads never fight your own scrolling.
+    private var revealedProject: UUID?
 
-    private static let rowHeight: CGFloat = 46
-    private static let monitorHeight: CGFloat = 70
-    private var footerHeight: CGFloat { store.showMonitor ? Self.monitorHeight + 12 : 0 }
+    /// With many projects the rows shrink to one line so that most of them fit on screen.
+    static func isCompact(_ store: WorkspaceStore) -> Bool { store.projects.count > 10 }
+    private var rowHeight: CGFloat { Self.isCompact(store) ? 27 : 46 }
 
     init(store: WorkspaceStore) {
         self.store = store
         agents = AgentsPanelView(store: store)
+        footer = MetersView(store: store)
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = Theme.sidebarFill.cgColor
@@ -31,10 +43,36 @@ final class SidebarView: FlippedView {
         goToButton.onClick = { [weak self] in self?.onGoTo?() }
         addSubview(goToButton)
 
+        overviewButton.detail = "⌘O"
+        overviewButton.alignment = .left
+        overviewButton.toolTip = "Every agent, its load and its limits on one screen"
+        overviewButton.onClick = { [weak self] in self?.onOverview?() }
+        addSubview(overviewButton)
+        footer.onClick = { [weak self] in self?.onOverview?() }
+
         addButton.font = Theme.ui(16, .regular)
         addButton.toolTip = "Add a project folder (⌘N)"
         addButton.onClick = { [weak self] in self?.onAddProject?() }
         addSubview(addButton)
+
+        for button in [selectButton, allButton] { button.font = Theme.ui(11, .medium) }
+        selectButton.toolTip = "Tick several projects and remove them together"
+        selectButton.onClick = { [weak self] in
+            guard let self else { return }
+            setTicked(ticked == nil ? [] : nil)
+        }
+        addSubview(selectButton)
+        allButton.onClick = { [weak self] in
+            guard let self else { return }
+            setTicked(ticked?.count == store.projects.count ? [] : Set(store.projects.map(\.id)))
+        }
+        addSubview(allButton)
+        removeButton.filled = true
+        removeButton.onClick = { [weak self] in
+            guard let self, let ticked, !ticked.isEmpty else { return }
+            if store.requestRemove(store.projects.filter { ticked.contains($0.id) }) { setTicked(nil) }
+        }
+        addSubview(removeButton)
 
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
@@ -42,6 +80,7 @@ final class SidebarView: FlippedView {
         scrollView.documentView = list
         addSubview(scrollView)
         addSubview(agents)
+        addSubview(footer)
 
         registerForDraggedTypes([.fileURL])
     }
@@ -50,6 +89,34 @@ final class SidebarView: FlippedView {
     required init?(coder: NSCoder) { fatalError("not used") }
 
     override var mouseDownCanMoveWindow: Bool { true }
+
+    // MARK: Ticking projects
+
+    /// Shows checkboxes with these projects ticked, or puts the plain list back.
+    func setTicked(_ projects: Set<UUID>?) {
+        ticked = projects
+        updateTicks()
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    private func toggleTick(_ project: Project) {
+        setTicked((ticked ?? []).symmetricDifference([project.id]))
+    }
+
+    private func updateTicks() {
+        // Projects can also go away through the menus while boxes are ticked.
+        ticked?.formIntersection(store.projects.map(\.id))
+        for row in rows { row.ticked = ticked.map { $0.contains(row.project.id) } }
+        let count = ticked?.count ?? 0
+        selectButton.title = ticked == nil ? "Select" : "Done"
+        allButton.title = count == store.projects.count ? "None" : "All"
+        removeButton.title = count == 0 ? "Tick projects to remove" : "Remove \(count) project\(count == 1 ? "" : "s")…"
+        removeButton.tint = count == 0 ? Theme.textFaint : Theme.destructive
+        addButton.isHidden = ticked != nil
+        allButton.isHidden = ticked == nil
+        removeButton.isHidden = ticked == nil
+    }
 
     func reload() {
         layer?.backgroundColor = Theme.sidebarFill.cgColor
@@ -61,74 +128,68 @@ final class SidebarView: FlippedView {
                 rows[index].project = project
             } else {
                 let row = ProjectRowView(project: project, store: store)
+                row.onTick = { [weak self] in self?.toggleTick($0) }
                 list.addSubview(row)
                 rows.append(row)
             }
             rows[index].needsDisplay = true
         }
+        updateTicks()
+        overviewButton.filled = store.overviewShown
+        overviewButton.needsDisplay = true
         agents.refresh()
+        footer.needsDisplay = true
         needsLayout = true
         needsDisplay = true
     }
 
     func refreshStatus() {
-        rows.forEach { $0.needsDisplay = true }
+        rows.forEach { $0.refresh() }
         let before = agents.entries.count
         agents.refresh()
-        if agents.entries.count != before { needsLayout = true }
-        needsDisplay = true
+        if agents.entries.count != before || footer.frame.height != footer.desiredHeight { needsLayout = true }
+        footer.refresh()
     }
 
     override func layout() {
         super.layout()
         let top = Theme.barHeight + 8
         goToButton.frame = NSRect(x: 12, y: top, width: bounds.width - 24, height: 28)
-        addButton.frame = NSRect(x: bounds.width - 36, y: top + 40, width: 24, height: 22)
-        let listTop = top + 68
+        overviewButton.frame = NSRect(x: 12, y: top + 32, width: bounds.width - 24, height: 28)
+        addButton.frame = NSRect(x: bounds.width - 36, y: top + 70, width: 24, height: 22)
+        selectButton.frame = NSRect(x: bounds.width - (ticked == nil ? 88 : 60), y: top + 70, width: 48, height: 22)
+        allButton.frame = NSRect(x: bounds.width - 104, y: top + 70, width: 42, height: 22)
+        removeButton.frame = NSRect(x: 12, y: top + 97, width: bounds.width - 24, height: 28)
+        let listTop = top + (ticked == nil ? 96 : 131)
+        let footerHeight = footer.desiredHeight
+        footer.frame = NSRect(x: 0, y: bounds.height - footerHeight, width: bounds.width, height: footerHeight)
         // The agent monitor sits above the system meters and takes as much room as it needs, up to 60%.
         let available = max(0, bounds.height - listTop - footerHeight)
-        var agentsHeight = min(agents.desiredHeight, max(AgentsPanelView.headerHeight, available * 0.6))
+        var agentsHeight = min(agents.desiredHeight, max(AgentsPanelView.headerHeight, available * (Self.isCompact(store) ? 0.45 : 0.6)))
         if available - agentsHeight < 110 { agentsHeight = max(AgentsPanelView.headerHeight, available - 110) }
         agents.frame = NSRect(x: 0, y: bounds.height - footerHeight - agentsHeight, width: bounds.width, height: agentsHeight)
-        scrollView.frame = NSRect(x: 0, y: listTop, width: bounds.width, height: max(0, available - agentsHeight))
-        list.frame = NSRect(x: 0, y: 0, width: bounds.width, height: max(CGFloat(rows.count) * Self.rowHeight + 8, scrollView.frame.height))
+        let activeRow = rows.first { $0.project.id == store.activeProjectID }
+        let wasVisible = activeRow.map { scrollView.documentVisibleRect.contains($0.frame) } ?? false
+        scrollView.frame = NSRect(x: 0, y: listTop, width: bounds.width, height: max(0, available - agentsHeight - 8))
+        list.frame = NSRect(x: 0, y: 0, width: bounds.width, height: max(CGFloat(rows.count) * rowHeight + 8, scrollView.frame.height))
         for (index, row) in rows.enumerated() {
-            row.frame = NSRect(x: 0, y: CGFloat(index) * Self.rowHeight, width: bounds.width, height: Self.rowHeight)
+            row.frame = NSRect(x: 0, y: CGFloat(index) * rowHeight, width: bounds.width, height: rowHeight)
+        }
+        // Also when the panels below grow over a row that was in view.
+        if let activeRow, wasVisible || activeRow.project.id != revealedProject, scrollView.frame.height > 0 {
+            revealedProject = activeRow.project.id
+            list.scrollToVisible(activeRow.frame)
         }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let top = Theme.barHeight + 8
-        Draw.text("PROJECTS  \(store.projects.count)", in: NSRect(x: 16, y: top + 45, width: bounds.width - 60, height: 14), font: Theme.ui(10, .semibold), color: Theme.textFaint)
-
-        if store.showMonitor { drawMonitor(top: bounds.height - footerHeight + 10) }
-    }
-
-    private func drawMonitor(top: CGFloat) {
-        let stats = store.monitor.stats
-        let labelFont = Theme.ui(10, .semibold)
-        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        let valueWidth: CGFloat = 92
-        let barX: CGFloat = 50
-        let barWidth = max(0, bounds.width - barX - valueWidth - 22)
-
-        func meter(_ label: String, fraction: Double, value: String, y: CGFloat) {
-            Draw.text(label, in: NSRect(x: 16, y: y, width: 34, height: 14), font: labelFont, color: Theme.textFaint)
-            let track = NSRect(x: barX, y: y + 5, width: barWidth, height: 4)
-            Theme.selected.setFill()
-            NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2).fill()
-            let clamped = min(max(fraction, 0), 1)
-            (clamped > 0.85 ? Theme.color(for: .attention) : Theme.accent).setFill()
-            NSBezierPath(roundedRect: NSRect(x: track.minX, y: track.minY, width: max(clamped > 0 ? 4 : 0, track.width * clamped), height: 4), xRadius: 2, yRadius: 2).fill()
-            Draw.text(value, in: NSRect(x: bounds.width - 16 - valueWidth, y: y - 1, width: valueWidth, height: 15), font: valueFont, color: Theme.textDim, alignment: .right)
-        }
-
-        meter("CPU", fraction: stats.cpu, value: "\(Int((stats.cpu * 100).rounded()))%", y: top)
-        let total = Int((Double(stats.memoryTotal) / 1_073_741_824).rounded())
-        meter("RAM", fraction: stats.memoryFraction, value: String(format: "%.1f / %d GB", Double(stats.memoryUsed) / 1_073_741_824, total), y: top + 19)
-        Draw.text("NET", in: NSRect(x: 16, y: top + 38, width: 34, height: 14), font: labelFont, color: Theme.textFaint)
-        let network = "↓ \(ByteFormat.rate(stats.download))   ↑ \(ByteFormat.rate(stats.upload))"
-        Draw.text(network, in: NSRect(x: barX, y: top + 37, width: bounds.width - barX - 16, height: 15), font: valueFont, color: Theme.textDim, alignment: .right)
+        let font = Theme.ui(10, .semibold)
+        let room = bounds.width - (ticked == nil ? 106 : 122)
+        var heading = ticked.map { "\($0.count) TICKED" } ?? "PROJECTS  \(store.projects.count)"
+        // In a narrow sidebar the count goes first.
+        if ticked == nil, Draw.width(of: heading, font: font) > room { heading = "PROJECTS" }
+        Draw.text(heading, in: NSRect(x: 16, y: top + 75, width: room, height: 14), font: font, color: Theme.textFaint)
     }
 
     // MARK: Dropping folders
@@ -152,7 +213,22 @@ final class SidebarView: FlippedView {
 final class ProjectRowView: FlippedView {
     var project: Project
     unowned let store: WorkspaceStore
+    /// Whether its checkbox is ticked; nil shows the status dot instead of a checkbox.
+    var ticked: Bool? { didSet { if ticked != oldValue { needsDisplay = true } } }
+    var onTick: ((Project) -> Void)?
     private var hovered = false { didSet { needsDisplay = true } }
+    private var drawn = ""
+
+    /// Redraws only if what it shows has changed since last time.
+    func refresh() {
+        let status = project.status
+        let counts = [PaneStatus.attention, .working, .idle].map { "\(project.count($0))" }.joined(separator: ",")
+        let now = "\(project.name)|\(project.branch ?? "")|\(project.isLive)|\(status?.rawValue ?? "")|\(counts)|\(status == .working && store.pulse)"
+        if now != drawn {
+            drawn = now
+            needsDisplay = true
+        }
+    }
 
     init(project: Project, store: WorkspaceStore) {
         self.project = project
@@ -175,7 +251,7 @@ final class ProjectRowView: FlippedView {
     override func mouseExited(with event: NSEvent) { hovered = false }
 
     override func mouseDown(with event: NSEvent) {
-        store.selectProject(project)
+        if ticked != nil { onTick?(project) } else { store.selectProject(project) }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -194,18 +270,26 @@ final class ProjectRowView: FlippedView {
         menu.addItem(actionItem("Move Down", enabled: store.projects.last !== project) { store.moveProject(project, by: 1) })
         menu.addItem(.separator())
         menu.addItem(actionItem("Remove Project…") { store.requestRemove(project) })
+        if ticked == nil { menu.addItem(actionItem("Select Several to Remove…") { [onTick] in onTick?(project) }) }
         return menu
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let selected = store.activeProjectID == project.id
+        let selected = store.activeProjectID == project.id && !store.overviewShown
+        let compact = SidebarView.isCompact(store)
+        toolTip = PathDisplay.abbreviate(project.path)
         if selected || hovered {
             (selected ? Theme.selected : Theme.hover).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 8, dy: 2), xRadius: 8, yRadius: 8).fill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 8, dy: compact ? 1 : 2), xRadius: 8, yRadius: 8).fill()
         }
 
         let status = project.status
-        Draw.statusDot(project.isLive ? status ?? .shell : nil, center: NSPoint(x: 26, y: bounds.height / 2), pulse: store.pulse)
+        let mark = NSPoint(x: 26, y: bounds.height / 2)
+        if let ticked {
+            Draw.checkbox(ticked, center: mark)
+        } else {
+            Draw.statusDot(project.isLive ? status ?? .shell : nil, center: mark, pulse: store.pulse)
+        }
 
         let waiting = project.count(.attention)
         let working = project.count(.working)
@@ -230,9 +314,22 @@ final class ProjectRowView: FlippedView {
         if working > 0 { parts.append("\(working) working") }
         if waiting > 0 { parts.append("\(waiting) waiting") }
         if ready > 0 { parts.append("\(ready) ready") }
-        let subtitle = parts.isEmpty ? PathDisplay.abbreviate(project.path) : parts.joined(separator: " · ")
+        let subtitle = parts.isEmpty ? project.branch.map { "⎇ " + $0 } ?? PathDisplay.abbreviate(project.path) : parts.joined(separator: " · ")
         let subtitleColor = waiting > 0 ? Theme.color(for: .attention) : working > 0 ? Theme.color(for: .working) : Theme.textFaint
         let width = max(0, bounds.width - 42 - trailing)
+        if compact {
+            let nameFont = Theme.ui(12.5, selected ? .semibold : .medium)
+            let nameWidth = min(Draw.width(of: project.name, font: nameFont) + 2, width)
+            Draw.text(project.name, in: NSRect(x: 42, y: 5, width: nameWidth, height: 17), font: nameFont, color: selected ? Theme.text : Theme.text.withAlphaComponent(0.85))
+            let detail = parts.isEmpty ? project.branch ?? "" : working > 0 ? "\(working) working" : waiting > 0 ? "" : "\(ready) ready"
+            let detailX = 42 + nameWidth + 8
+            // Half a word says nothing; leave a status out when it does not fit. Branch names may be cut.
+            let room = width - nameWidth - 8
+            if room > 34, parts.isEmpty || Draw.width(of: detail, font: Theme.ui(10.5)) <= room {
+                Draw.text(detail, in: NSRect(x: detailX, y: 6.5, width: 42 + width - detailX, height: 14), font: Theme.ui(10.5), color: parts.isEmpty ? Theme.textFaint : subtitleColor, alignment: .right)
+            }
+            return
+        }
         Draw.text(project.name, in: NSRect(x: 42, y: 7, width: width, height: 17), font: Theme.ui(13, selected ? .semibold : .medium), color: selected ? Theme.text : Theme.text.withAlphaComponent(0.85))
         Draw.text(subtitle, in: NSRect(x: 42, y: 25, width: width, height: 14), font: Theme.ui(11), color: subtitleColor)
     }

@@ -9,12 +9,24 @@ final class TabBarView: FlippedView {
 
     private var items: [TabItemView] = []
     private let addButton = HoverButton(title: "+")
+    /// One button per installed agent: a new tab in this project with the agent running.
+    private let agentButtons: [HoverButton]
+    private static let agentWidth: CGFloat = 58
 
     init(store: WorkspaceStore) {
         self.store = store
+        agentButtons = store.installedAgents.enumerated().map { index, agent in
+            let button = HoverButton(title: agent)
+            button.font = Theme.ui(11, .medium)
+            button.filled = true
+            button.toolTip = "New tab with \(agent) (⌥⌘\(index + 1))"
+            button.onClick = { [weak store] in store?.newTab(running: agent) }
+            return button
+        }
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = Theme.chromeFill.cgColor
+        agentButtons.forEach(addSubview)
         addButton.font = Theme.ui(16, .regular)
         addButton.toolTip = "New tab (⌘T)"
         addButton.onClick = { [weak self] in self?.store.newTab() }
@@ -47,17 +59,24 @@ final class TabBarView: FlippedView {
             items[index].needsDisplay = true
         }
         addButton.isHidden = store.activeProject == nil
+        agentButtons.forEach { $0.needsDisplay = true }
         needsLayout = true
     }
 
     func refreshStatus() {
-        items.forEach { $0.needsDisplay = true }
+        items.forEach { $0.refresh() }
     }
 
     override func layout() {
         super.layout()
         let start = leadingInset + 8
-        let available = max(0, bounds.width - start - 44)
+        let agentsWidth = CGFloat(agentButtons.count) * (Self.agentWidth + 6) + 8
+        let showsAgents = store.activeProject != nil && bounds.width - start - agentsWidth > 260
+        for (index, button) in agentButtons.enumerated() {
+            button.isHidden = !showsAgents
+            button.frame = NSRect(x: bounds.width - agentsWidth + CGFloat(index) * (Self.agentWidth + 6), y: 8, width: Self.agentWidth, height: bounds.height - 16)
+        }
+        let available = max(0, bounds.width - start - 44 - (showsAgents ? agentsWidth : 0))
         let count = CGFloat(max(1, items.count))
         let width = min(220, max(48, (available - (count - 1) * 4) / count))
         var x = start
@@ -97,6 +116,18 @@ final class TabItemView: FlippedView {
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
 
+    private var drawn = ""
+
+    /// Redraws only if what it shows has changed since last time.
+    func refresh() {
+        let status = tab.status
+        let now = "\(tab.title)|\(status?.rawValue ?? "")|\(status == .working && store.pulse)"
+        if now != drawn {
+            drawn = now
+            needsDisplay = true
+        }
+    }
+
     private var closeRect: NSRect { NSRect(x: bounds.width - 24, y: (bounds.height - 18) / 2, width: 18, height: 18) }
 
     override func mouseDown(with event: NSEvent) {
@@ -131,7 +162,7 @@ final class TabItemView: FlippedView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let selected = store.activeProject?.activeTabIndex == index
+        let selected = store.activeProject?.activeTabIndex == index && !store.overviewShown
         if selected || hovered {
             (selected ? Theme.selected : Theme.hover).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()

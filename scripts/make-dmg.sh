@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-2.0.0}"
+VERSION="${VERSION:-2.1.0}"
 LABEL="${1:-$(uname -m)}"
 OUTPUT_DIR="${OUTPUT_DIR:-dist}"
 APP="$OUTPUT_DIR/Hexoterm.app"

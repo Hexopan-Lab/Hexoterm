@@ -4,31 +4,26 @@
 
 A fast, minimal macOS terminal for running many coding agents at once. Twenty projects, thirty Claude Code, Codex, Gemini or Kimi sessions, one window, and a sidebar that tells you which of them are working, sleeping, or waiting for you.
 
-Black glass by default: a plain black terminal you can make see-through and blurred, like iTerm2.
-
-![Hexoterm: projects and agents in the sidebar, split terminals on the right](docs/images/terminal.png)
+Deep navy glass by default: a dark blue terminal you can make see-through and blurred, like iTerm2.
 
 ## Features
 
 - **Agent monitor.** The sidebar lists every agent (Claude Code, Codex, Gemini, Kimi, agy, aider, opencode, …) with how many are *running*, *sleeping*, *waiting for you* or *stopped*, plus a one-line note on what each is doing, taken from its terminal title. Click one to jump to it.
+- **Overview (`⌘O`).** One screen for everything: CPU, GPU, memory and network graphs, how much of each agent's plan is used, and a card per agent with its project, git branch, state, how long it has been in it, CPU and memory. Arrow keys and Return jump to one.
+- **Limits.** How much of your Claude Code, Codex and agy plans is used and when they reset, always visible in the sidebar.
+- **Start an agent in one click.** Buttons at the top right, or `⌥⌘1`–`⌥⌘3`, open a new tab with claude, codex or agy already running.
 - **Projects in a sidebar.** Each project is a folder with its own tabs and splits, with a dot and a count showing what its agents are doing.
 - **Tabs and splits.** `⌘T` new tab, `⌘D` split right, `⇧⌘D` split down, draggable dividers, zoom a pane, move between panes with the keyboard.
 - **Needs-you alerts.** When an agent stops while you are looking elsewhere, its pane is flagged, the Dock icon gets a badge, and `⌘J` takes you to it.
 - **Go to anything.** `⌘P` opens a switcher over every project and agent, with the ones that need you first.
 - **Glass window.** Transparency and Blur sliders in Settings, like iTerm2.
-- **Six themes.** Black (default), Midnight, Mocha, Dracula, Nord, Gruvbox.
-- **Restores your layout.** Projects, tabs, splits and working directories come back on launch. Shells start only when you open a tab, so launch stays fast with dozens of projects. Agents are not restarted automatically.
-- **System load at a glance.** CPU, memory and network at the bottom of the sidebar.
+- **Eight themes.** Hexo Blue (default), Black, Hologram, Midnight, Mocha, Dracula, Nord, Gruvbox.
+- **Activity line.** A thin line glides along the top of a terminal while something runs in it.
+- **Five app icons.** Pick one in Settings; the Dock keeps it after you quit.
+- **Restores your layout.** Projects, tabs, splits and working directories come back on launch. Shells start only when you open a tab, so launch stays fast with dozens of projects. The project you were in always opens with a terminal, and without any projects you get one in your home folder. Turn on "Continue agents when their tab is reopened" in Settings to pick conversations back up as well.
+- **System load at a glance.** CPU, GPU, memory and network at the bottom of the sidebar, plus CPU and memory per agent, counting every tool and server it started.
+- **Light on memory.** Terminals you are not looking at give back their GPU buffers.
 - **Sharp text.** GPU (Metal) rendering with thin strokes. On first launch it adopts the font of your iTerm2 default profile; otherwise it uses the bundled JetBrains Mono Nerd Font.
-
-## A closer look
-
-<table>
-<tr>
-<td width="34%" valign="top"><b>Agent monitor</b><br>Every agent in every project: running, sleeping, needs you or stopped, with a one-line note on what each is doing.<br><br><img src="docs/images/agent-monitor.png" alt="Agent monitor in the sidebar"></td>
-<td valign="top"><b>Themes</b><br>Black by default, plus Midnight, Mocha, Dracula, Nord and Gruvbox.<br><br><img src="docs/images/theme-dracula.png" alt="Dracula theme"><br><br><b>Settings</b><br>Transparency and Blur sliders like iTerm2.<br><br><img src="docs/images/settings.png" width="520" alt="Settings window"></td>
-</tr>
-</table>
 
 ## Install
 
@@ -66,23 +61,27 @@ Pushing a tag such as `v2.0.0` runs the GitHub Actions workflow that builds and 
 | Zoom pane | `⇧⌘↩` |
 | Go to project or agent | `⌘P` |
 | Next agent that needs you | `⌘J` |
+| Overview | `⌘O` |
+| New tab with claude / codex / agy | `⌥⌘1` / `⌥⌘2` / `⌥⌘3` (the ones you have installed) |
 | Toggle sidebar | `⌘B` |
 | Find, clear buffer | `⌘F`, `⌘K` |
 | Text size | `⌘+`, `⌘-`, `⌘0` |
 | Full screen | `⌘↩` |
 | Settings | `⌘,` |
 
-You can also drop a folder on the sidebar to add it. Right-click a project or tab to rename, reorder or remove it.
+You can also drop a folder on the sidebar to add it. Right-click a project or tab to rename, reorder or remove it. To remove several projects at once, click **Select** above the list, tick them and click **Remove**; nothing on disk is deleted.
 
 **Shift+Tab and agents.** Claude Code uses Shift+Tab to change mode, so Hexoterm only takes it when the project has more than one tab. Turn it off in Settings to always pass it to the agent; `⌃Tab` keeps switching tabs.
 
 ## Settings (`⌘,`)
 
-- **Theme**, **Transparency** and **Blur**.
+- **Theme**, **App icon**, **Transparency**, **Blur** and the **Activity line**.
 - **Font**, size and thin strokes.
 - **Use Option as Meta key** (on by default; turn it off to type characters that need Option).
 - **Shift+Tab switches to the next tab.**
-- **Show CPU, memory and network in the sidebar.**
+- **System load** in the sidebar: CPU, GPU, memory and network.
+- **Plan limits**: how much of each agent's plan is used.
+- **Continue agents when their tab is reopened** (off by default): runs `claude --continue`, `codex resume --last` or `agy --continue`.
 
 State is stored in `~/Library/Application Support/Hexoterm/state.json`.
 
@@ -100,16 +99,18 @@ Only panes that have a shell running are counted, so tabs you have not opened si
 ## Notes
 
 - The background blur uses the same private macOS call as iTerm2 (`CGSSetWindowBackgroundBlurRadius`), looked up at run time. If a future macOS removes it, the window simply stays unblurred.
-- Everything is local. Hexoterm makes no network requests and sends no telemetry.
+- Hexoterm sends no telemetry and never reads your sign-in tokens. Claude Code's limits come from the numbers it caches in `~/.claude.json`, so they are as fresh as Claude Code's last check. For the others Hexoterm runs `codex app-server` and `agy usage --json` every 5 minutes, and those tools contact their own services. Turn limits off in Settings to stop that.
+- GPU load is for the whole Mac; macOS does not report it per terminal.
+- An app icon other than the default is stored as a custom icon on the app itself, the way Finder does it. `codesign --verify --strict` then complains about Finder information on the bundle; choosing the default icon removes it.
 
 ## Development
 
 ```sh
 scripts/test.sh                   # unit tests
-swift scripts/make-icons.swift    # redraw the app icon
+swift scripts/make-icons.swift    # redraw the app icons
 ```
 
-- `Sources/HexotermKit`: pure model code with tests (split tree, status tracker, saved state, fuzzy matching).
+- `Sources/HexotermKit`: pure model code with tests (split tree, status tracker, saved state, plan limits, process tree, fuzzy matching).
 - `Sources/Hexoterm`: the AppKit app. `WorkspaceStore` owns projects, tabs and panes; `MainWindowController` lays out the sidebar, tab bar and the active tab's `SplitContainerView`; `TerminalPane` wraps a [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) view.
 
 For layout debugging, `HEXOTERM_SNAPSHOT=/tmp/out.png HEXOTERM_STATE_DIR=/tmp/state .build/debug/Hexoterm` renders the window to a PNG and quits.

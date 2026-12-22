@@ -38,9 +38,16 @@ enum AgentState {
 struct AgentEntry {
     let pane: TerminalPane
     let project: String
+    let branch: String?
     let state: AgentState
 
     var name: String { pane.agentName ?? pane.exitedAgent ?? "agent" }
+
+    /// "12% · 640 MB" for the agent and every tool it started.
+    var load: String {
+        guard state != .stopped, pane.usage.memory > 0 else { return "" }
+        return "\(Int((pane.usage.cpu * 100).rounded()))% · \(ByteFormat.memory(pane.usage.memory))"
+    }
 }
 
 /// A small monitor of every agent in every project: how many run, sleep, wait for you or have stopped,
@@ -54,6 +61,7 @@ final class AgentsPanelView: FlippedView {
     private let scrollView = NSScrollView()
     private let list = FlippedView()
     private var rows: [AgentRowView] = []
+    private var drawnSummary = ""
 
     init(store: WorkspaceStore) {
         self.store = store
@@ -74,15 +82,20 @@ final class AgentsPanelView: FlippedView {
 
     func count(_ state: AgentState) -> Int { entries.count { $0.state == state } }
 
-    /// Rebuilds the list from the live panes. Rows are reused so a click never destroys the row handling it.
-    func refresh() {
+    /// Every agent, the ones that need you first and otherwise in project order.
+    static func entries(in store: WorkspaceStore) -> [AgentEntry] {
         var found: [(entry: AgentEntry, order: Int)] = []
         for project in store.projects {
             for pane in project.livePanes {
-                if let state = pane.agentState { found.append((AgentEntry(pane: pane, project: project.name, state: state), found.count)) }
+                if let state = pane.agentState { found.append((AgentEntry(pane: pane, project: project.name, branch: project.branch, state: state), found.count)) }
             }
         }
-        entries = found.sorted { ($0.entry.state.priority, $1.order) > ($1.entry.state.priority, $0.order) }.map(\.entry)
+        return found.sorted { ($0.entry.state.priority, $1.order) > ($1.entry.state.priority, $0.order) }.map(\.entry)
+    }
+
+    /// Rebuilds the list from the live panes. Rows are reused so a click never destroys the row handling it.
+    func refresh() {
+        entries = Self.entries(in: store)
         let countChanged = rows.count != entries.count
         while rows.count > entries.count { rows.removeLast().removeFromSuperview() }
         while rows.count < entries.count {
@@ -92,10 +105,14 @@ final class AgentsPanelView: FlippedView {
         }
         for (index, entry) in entries.enumerated() {
             rows[index].entry = entry
-            rows[index].needsDisplay = true
+            rows[index].refresh()
         }
         if countChanged { needsLayout = true }
-        needsDisplay = true
+        let summary = [AgentState.running, .sleeping, .needsYou, .stopped].map { "\(count($0))" }.joined(separator: ",")
+        if summary != drawnSummary {
+            drawnSummary = summary
+            needsDisplay = true
+        }
     }
 
     override func layout() {
@@ -132,6 +149,17 @@ final class AgentRowView: FlippedView {
     var entry: AgentEntry?
     unowned let store: WorkspaceStore
     private var hovered = false { didSet { needsDisplay = true } }
+    private var drawn = ""
+
+    /// Redraws only if what it shows has changed since last time.
+    func refresh() {
+        guard let entry else { return }
+        let now = "\(entry.name)|\(entry.project)|\(entry.state)|\(entry.pane.activity)|\(entry.load)|\(entry.state == .running && store.pulse)"
+        if now != drawn {
+            drawn = now
+            needsDisplay = true
+        }
+    }
 
     init(store: WorkspaceStore) {
         self.store = store
@@ -165,12 +193,16 @@ final class AgentRowView: FlippedView {
         Draw.statusDot(entry.state.paneStatus, center: NSPoint(x: 24, y: 13), pulse: store.pulse)
         let stateFont = Theme.ui(10, .medium)
         let stateWidth = Draw.width(of: entry.state.label, font: stateFont)
-        Draw.text(entry.state.label, in: NSRect(x: bounds.width - 16 - stateWidth, y: 5, width: stateWidth + 2, height: 14), font: stateFont, color: entry.state.color, alignment: .right)
+        Draw.text(entry.state.label, in: NSRect(x: bounds.width - 18 - stateWidth, y: 5, width: stateWidth + 2, height: 14), font: stateFont, color: entry.state.color, alignment: .right)
         let nameFont = Theme.ui(12, .semibold)
         let nameWidth = min(Draw.width(of: entry.name, font: nameFont), max(0, bounds.width - 70 - stateWidth))
         Draw.text(entry.name, in: NSRect(x: 38, y: 4, width: nameWidth + 2, height: 16), font: nameFont, color: Theme.text)
         let projectX = 38 + nameWidth + 6
         Draw.text(entry.project, in: NSRect(x: projectX, y: 5, width: max(0, bounds.width - projectX - stateWidth - 24), height: 15), font: Theme.ui(11), color: Theme.textDim)
-        Draw.text(entry.pane.activity, in: NSRect(x: 38, y: 20, width: max(0, bounds.width - 54), height: 14), font: Theme.ui(10.5), color: Theme.textFaint)
+        let loadFont = Theme.digits(10)
+        let load = bounds.width < 200 ? "" : entry.load
+        let loadWidth = load.isEmpty ? 0 : Draw.width(of: load, font: loadFont) + 2
+        Draw.text(load, in: NSRect(x: bounds.width - 16 - loadWidth, y: 20, width: loadWidth, height: 14), font: loadFont, color: Theme.textFaint, alignment: .right)
+        Draw.text(entry.pane.activity, in: NSRect(x: 38, y: 20, width: max(0, bounds.width - 60 - loadWidth), height: 14), font: Theme.ui(10.5), color: Theme.textDim)
     }
 }

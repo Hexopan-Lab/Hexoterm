@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIGURATION="${CONFIGURATION:-release}"
-VERSION="${VERSION:-2.0.0}"
+VERSION="${VERSION:-2.1.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 OUTPUT_DIR="${OUTPUT_DIR:-dist}"
@@ -33,6 +33,7 @@ fi
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD_NUMBER/" Resources/Bundle/Info.plist > "$APP/Contents/Info.plist"
 cp -R Resources/Fonts "$APP/Contents/Resources/Fonts"
 cp Assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp -R Assets/Icons "$APP/Contents/Resources/Icons"
 cp LICENSE THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
 
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
