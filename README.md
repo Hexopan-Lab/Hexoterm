@@ -8,7 +8,7 @@ Deep navy glass by default: a dark blue terminal you can make see-through and bl
 
 ## Features
 
-- **Agent monitor.** The sidebar lists every agent (Claude Code, Codex, Gemini, Kimi, agy, aider, opencode, …) with how many are *running*, *sleeping*, *waiting for you* or *stopped*, plus a one-line note on what each is doing, taken from its terminal title. Click one to jump to it.
+- **Agent monitor.** The sidebar lists every agent (Claude Code, Codex, Gemini, Kimi, agy, aider, opencode, …) with how many are *running*, *sleeping*, *waiting for you* or *stopped*, plus a one-line note on what each is doing or what it is waiting for, such as a permission. Click one to jump to it.
 - **Overview (`⌘O`).** One screen for everything: CPU, GPU, memory and network graphs, how much of each agent's plan is used, and a card per agent with its project, git branch, state, how long it has been in it, CPU and memory. Arrow keys and Return jump to one.
 - **Limits.** How much of your Claude Code, Codex and agy plans is used and when they reset, always visible in the sidebar.
 - **Start an agent in one click.** Buttons at the top right, or `⌥⌘1`–`⌥⌘3`, open a new tab with claude, codex or agy already running.
@@ -90,9 +90,10 @@ State is stored in `~/Library/Application Support/Hexoterm/state.json`.
 Twice a second each pane is sampled, without touching the output path:
 
 1. The foreground process of the pane's pty is looked up; its arguments decide whether it is a known agent.
-2. An agent that keeps producing output (its spinner) for 1.5 s is **running**. Output that only echoes your typing does not count.
-3. When a running agent goes quiet for 2 s it is **sleeping** if you were looking at it, or **needs you** if you were not. A bell from an agent you are not looking at flags it too.
-4. An agent that quits leaves its row marked **stopped**.
+2. An agent that reports its own state is believed. Claude Code, Codex, agy and opencode do this through the [Program Status Protocol](https://docs.otty.sh/vt/osc/osc-7501) (OSC 7501), with nothing to set up. One that is blocked on a permission, a question or a sign-in **needs you** until you answer, even while you are looking at it, and its row says why. Reports count only while an agent is in the foreground, and go away with it.
+3. Without reports, Hexoterm goes by the output. An agent that keeps producing output (its spinner) for 1.5 s is **running**. Output that only echoes your typing does not count.
+4. When a running agent goes quiet for 2 s it is **sleeping** if you were looking at it, or **needs you** if you were not. A bell from an agent you are not looking at flags it too.
+5. An agent that quits leaves its row marked **stopped**.
 
 Only panes that have a shell running are counted, so tabs you have not opened since launch do not show up yet.
 

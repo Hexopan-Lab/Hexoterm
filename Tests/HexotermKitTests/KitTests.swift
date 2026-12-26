@@ -102,6 +102,104 @@ import Testing
     }
 }
 
+@Suite struct AgentReportTests {
+    func sample(_ report: AgentReport?, seen: Bool, output: Bool = false, spinner: Bool = false) -> StatusTracker.Sample {
+        .init(isAgent: true, hasForegroundJob: true, outputChanged: output, titleSpinner: spinner, seen: seen, report: report)
+    }
+
+    @Test func blockedNeedsYouEvenWhileYouLook() {
+        var tracker = StatusTracker()
+        let blocked = AgentReport(state: .blocked, reason: .permission)
+        for _ in 0..<6 { #expect(tracker.update(sample(blocked, seen: true)) == .attention) }
+        #expect(tracker.update(sample(.init(state: .working), seen: true)) == .working)
+    }
+
+    @Test func reportsWinOverOutputAndSilence() {
+        var tracker = StatusTracker()
+        for _ in 0..<10 { #expect(tracker.update(sample(.init(state: .working), seen: true)) == .working) }
+        for _ in 0..<10 { #expect(tracker.update(sample(.init(state: .idle), seen: true, output: true, spinner: true)) == .idle) }
+    }
+
+    @Test func aResultFlagsThePaneOnlyOnce() {
+        var tracker = StatusTracker()
+        let done = AgentReport(state: .done, message: "fixed the bug")
+        tracker.update(sample(.init(state: .working), seen: false))
+        #expect(tracker.update(sample(done, seen: false)) == .attention)
+        #expect(tracker.update(sample(done, seen: false)) == .attention)
+        #expect(tracker.update(sample(done, seen: true)) == .idle)
+        #expect(tracker.update(sample(done, seen: false)) == .idle)
+        #expect(tracker.update(sample(.init(state: .error), seen: false)) == .attention)
+    }
+
+    @Test func idleOnlyFlagsAnAgentThatWasWorking() {
+        var tracker = StatusTracker()
+        #expect(tracker.update(sample(.init(state: .idle), seen: false)) == .idle)
+        tracker.update(sample(.init(state: .working), seen: false))
+        #expect(tracker.update(sample(.init(state: .idle), seen: false)) == .attention)
+    }
+
+    @Test func withoutReportsTheOldRulesApplyAgain() {
+        var tracker = StatusTracker()
+        tracker.update(sample(.init(state: .working), seen: true))
+        for _ in 0..<3 { #expect(tracker.update(sample(nil, seen: true)) == .working) }
+        #expect(tracker.update(sample(nil, seen: true)) == .idle)
+    }
+
+    @Test func reportsOfOtherProgramsAreIgnored() {
+        var tracker = StatusTracker()
+        let blocked = AgentReport(state: .blocked)
+        #expect(tracker.update(.init(isAgent: false, hasForegroundJob: true, outputChanged: false, seen: false, report: blocked)) == .running)
+        #expect(tracker.update(.init(isAgent: false, hasForegroundJob: false, outputChanged: false, seen: false, report: blocked)) == .shell)
+    }
+
+    @Test func mostUrgentReportIsShown() {
+        let working = AgentReport(state: .working), blocked = AgentReport(state: .blocked, message: "a"), later = AgentReport(state: .blocked, message: "b")
+        #expect(AgentReport.mostUrgent([blocked, working, .init(state: .done), .init(state: .error)]) == blocked)
+        #expect(AgentReport.mostUrgent([blocked, later, working]) == later)
+        #expect(AgentReport.mostUrgent([working, .init(state: .done), .init(state: .idle)]) == working)
+        #expect(AgentReport.mostUrgent([]) == nil)
+    }
+
+    @Test func aReportLeavesWithItsProgram() {
+        var inbox = AgentReportInbox()
+        let blocked = AgentReport(state: .blocked)
+        // The report can arrive before the program that wrote it is noticed.
+        inbox.receive([blocked])
+        #expect(inbox.sampled(foreground: 100) == false)
+        #expect(inbox.sampled(foreground: 100) == false)
+        #expect(inbox.current == blocked)
+        #expect(inbox.sampled(foreground: nil) == true)
+        #expect(inbox.current == nil)
+    }
+
+    @Test func theNextProgramDoesNotInheritAReport() {
+        var inbox = AgentReportInbox()
+        inbox.sampled(foreground: 100)
+        inbox.receive([.init(state: .blocked)])
+        inbox.sampled(foreground: 100)
+        #expect(inbox.sampled(foreground: 200) == true)
+        #expect(inbox.current == nil)
+        // Its own first report, in the same half second as its start, is kept.
+        inbox.receive([.init(state: .idle)])
+        #expect(inbox.sampled(foreground: 300) == false)
+        #expect(inbox.current?.state == .idle)
+    }
+
+    @Test func explanations() {
+        #expect(AgentReport(state: .blocked, reason: .permission, message: "run npm test").explanation == "Permission: run npm test")
+        #expect(AgentReport(state: .blocked, reason: .auth).explanation == "Needs you to sign in")
+        #expect(AgentReport(state: .blocked).explanation == "Waiting for you")
+        #expect(AgentReport(state: .error, message: "rate limited").explanation == "Failed: rate limited")
+        #expect(AgentReport(state: .working, message: "reading").explanation == nil)
+    }
+
+    @Test func untrustedTextBecomesOnePlainLine() {
+        #expect(AgentReport(state: .done, message: " a\n\tb\u{1b}[31m \u{202e}c\u{200b}d ").message == "a b [31m cd")
+        #expect(AgentReport(state: .done, message: "\u{202e}\n").message == nil)
+        #expect(AgentReport(state: .done, message: String(repeating: "x", count: 900)).message?.count == 200)
+    }
+}
+
 @Suite struct LimitTests {
     let now = Date(timeIntervalSince1970: 1_797_940_000)
 

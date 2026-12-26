@@ -42,6 +42,7 @@ public enum PaneStatus: String, Sendable, CaseIterable {
 ///
 /// An agent animates a spinner for as long as it works, so sustained output means
 /// "working" and silence means "waiting for you". Output that only echoes typing is ignored.
+/// An agent that reports its own state (see AgentReport) is believed instead.
 public struct StatusTracker: Sendable {
     public struct Sample: Sendable {
         public var isAgent: Bool
@@ -53,8 +54,10 @@ public struct StatusTracker: Sendable {
         /// The pane is on screen and the app is frontmost.
         public var seen: Bool
         public var bell: Bool
+        /// What the agent itself says it is doing, if it does.
+        public var report: AgentReport?
 
-        public init(isAgent: Bool, hasForegroundJob: Bool, outputChanged: Bool, recentInput: Bool = false, titleSpinner: Bool = false, seen: Bool, bell: Bool = false) {
+        public init(isAgent: Bool, hasForegroundJob: Bool, outputChanged: Bool, recentInput: Bool = false, titleSpinner: Bool = false, seen: Bool, bell: Bool = false, report: AgentReport? = nil) {
             self.isAgent = isAgent
             self.hasForegroundJob = hasForegroundJob
             self.outputChanged = outputChanged
@@ -62,6 +65,7 @@ public struct StatusTracker: Sendable {
             self.titleSpinner = titleSpinner
             self.seen = seen
             self.bell = bell
+            self.report = report
         }
     }
 
@@ -73,6 +77,7 @@ public struct StatusTracker: Sendable {
     public private(set) var status: PaneStatus = .shell
     private var activeSamples = 0
     private var quietSamples = 0
+    private var lastReport: AgentReport?
 
     public init() {}
 
@@ -81,11 +86,21 @@ public struct StatusTracker: Sendable {
         guard sample.isAgent else {
             activeSamples = 0
             quietSamples = 0
+            lastReport = nil
             // An agent that quit unseen keeps its flag until you look.
             if status == .attention, !sample.seen { return status }
             status = sample.hasForegroundJob ? .running : .shell
             return status
         }
+
+        if let report = sample.report {
+            activeSamples = 0
+            quietSamples = 0
+            status = status(for: report, sample)
+            lastReport = report
+            return status
+        }
+        lastReport = nil
 
         if sample.titleSpinner || (sample.outputChanged && !sample.recentInput) {
             activeSamples += 1
@@ -112,5 +127,20 @@ public struct StatusTracker: Sendable {
             }
         }
         return status
+    }
+
+    private func status(for report: AgentReport, _ sample: Sample) -> PaneStatus {
+        switch report.state {
+        case .working:
+            return .working
+        case .blocked:
+            // Looking at the question does not answer it, so this stays until the agent moves on.
+            return .attention
+        case .idle, .done, .error:
+            if sample.seen { return .idle }
+            // A result keeps being reported after you have seen it; only a new one flags the pane.
+            let isNewResult = report.state != .idle && report != lastReport
+            return isNewResult || sample.bell || status == .working || status == .attention ? .attention : .idle
+        }
     }
 }

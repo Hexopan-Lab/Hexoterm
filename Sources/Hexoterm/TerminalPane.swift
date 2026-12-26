@@ -138,6 +138,7 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
     private let counter = OutputCounter()
     private var lastCount: UInt64 = 0
     private var tracker = StatusTracker()
+    private var inbox = AgentReportInbox()
     private var lastInput: TimeInterval = 0
     private var bellPending = false
     private var samples = 0
@@ -314,11 +315,13 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         return exitedAgent == nil ? nil : .stopped
     }
 
-    /// A short line about what the agent is doing, taken from its terminal title.
+    /// A short line about what the agent is doing: why it stopped if it said so, or else its terminal title.
     var activity: String {
         if agentState == .stopped { return "exited" }
+        if isAgent, let explanation = inbox.current?.explanation { return explanation }
         let trimmed = title.drop { !($0.isLetter || $0.isNumber) }
         if !trimmed.isEmpty { return String(trimmed) }
+        if isAgent, let message = inbox.current?.message { return message }
         return status == .working ? "working…" : "waiting for you"
     }
 
@@ -383,6 +386,11 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
             changed = true
         }
 
+        if inbox.sampled(foreground: group) {
+            terminal.clearProgramStatus()
+            changed = true
+        }
+
         if isAgent {
             agentName = foregroundName
             exitedAgent = nil
@@ -400,7 +408,8 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
             recentInput: now - lastInput < 0.7,
             titleSpinner: Self.startsWithSpinner(title),
             seen: seen,
-            bell: bellPending
+            bell: bellPending,
+            report: inbox.current
         ))
         bellPending = false
         if next != status {
@@ -432,6 +441,16 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         guard cleaned != self.title else { return }
         self.title = cleaned
         delegate?.paneMetadataChanged(self)
+    }
+
+    /// The agent says what it is doing (OSC 7501). The next sample turns it into a status.
+    func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus]) {
+        let reports = records.compactMap { record in
+            AgentReport.State(rawValue: record.state.rawValue).map { state in
+                AgentReport(state: state, reason: record.kind.flatMap { .init(rawValue: $0.rawValue) }, message: record.message ?? record.title)
+            }
+        }
+        if inbox.receive(reports) { delegate?.paneMetadataChanged(self) }
     }
 
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
