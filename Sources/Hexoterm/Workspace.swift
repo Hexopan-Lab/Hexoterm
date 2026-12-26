@@ -25,6 +25,7 @@ final class Tab {
     var active: TerminalPane? { panes[activePane] }
     var orderedPanes: [TerminalPane] { tree.leaves.compactMap { panes[$0] } }
     var status: PaneStatus? { PaneStatus.aggregate(panes.values.map(\.status)) }
+    var showsFailure: Bool { orderedPanes.showsFailure }
 
     var title: String {
         if let name, !name.isEmpty { return name }
@@ -36,25 +37,40 @@ final class Tab {
     }
 }
 
+extension [TerminalPane] {
+    /// Whether the one dot that stands for all of these should be red. A question or running work is more pressing.
+    var showsFailure: Bool {
+        switch PaneStatus.aggregate(map(\.status)) {
+        case .attention: filter { $0.status == .attention }.allSatisfy(\.hasFailed)
+        case .idle: contains(where: \.hasFailed)
+        default: false
+        }
+    }
+}
+
 final class Project {
     let id: UUID
     var name: String
     var path: String
+    var identity: ProjectIdentity { didSet { livePanes.forEach { $0.identity = identity } } }
     var tabs: [Tab] = []
     var activeTabIndex = 0
     var branch: String?
 
-    init(id: UUID = UUID(), name: String, path: String) {
+    init(id: UUID = UUID(), name: String, path: String, identity: ProjectIdentity) {
         self.id = id
         self.name = name
         self.path = path
+        self.identity = identity
     }
 
     var activeTab: Tab? { tabs.indices.contains(activeTabIndex) ? tabs[activeTabIndex] : nil }
     var livePanes: [TerminalPane] { tabs.flatMap(\.orderedPanes) }
     var isLive: Bool { tabs.contains(where: \.isLive) }
     var status: PaneStatus? { PaneStatus.aggregate(livePanes.map(\.status)) }
+    var showsFailure: Bool { livePanes.showsFailure }
     func count(_ status: PaneStatus) -> Int { livePanes.count { $0.status == status } }
+    var failures: Int { livePanes.count { $0.hasFailed } }
 }
 
 enum WorkspaceChange {
@@ -69,7 +85,8 @@ enum WorkspaceChange {
 /// The single source of truth: every project, tab and pane, plus the actions on them.
 final class WorkspaceStore: TerminalPaneDelegate {
     private(set) var projects: [Project] = []
-    private(set) var activeProjectID: UUID?
+    private(set) var activeProjectID: UUID? { didSet { if let activeProjectID { recent.visit(activeProjectID) } } }
+    private var recent = RecentVisits()
     private(set) var fontSize = 13.0
     private(set) var fontName: String?
     private(set) var fontSmoothing = false
@@ -188,15 +205,15 @@ final class WorkspaceStore: TerminalPaneDelegate {
         resumeAgents = state.resumeAgents
         agentCommand = state.agentCommand
         themeID = Palette.named(state.theme).id
-        iconID = AppIcons.known(state.icon)
+        iconID = AppIcon.known(state.icon)
         showActivityLine = state.showActivityLine
         Theme.current = Palette.named(themeID)
         transparency = state.transparency
         blurRadius = state.blurRadius
-        Theme.opacity = Theme.opacity(forTransparency: transparency)
+        Theme.transparency = transparency
         shiftTabSwitchesTabs = state.shiftTabSwitchesTabs
-        projects = state.projects.map { saved in
-            let project = Project(id: saved.id, name: saved.name, path: saved.path)
+        projects = zip(state.projects, ProjectIdentity.resolve(state.projects)).map { saved, identity in
+            let project = Project(id: saved.id, name: saved.name, path: saved.path, identity: identity)
             project.tabs = saved.tabs.compactMap { tab in
                 let leaves = tab.tree.leaves
                 guard let first = leaves.first else { return nil }
@@ -237,7 +254,7 @@ final class WorkspaceStore: TerminalPaneDelegate {
                 for (id, pane) in tab.panes { panes[id] = SavedPane(cwd: pane.cwd, agentName: pane.agentName) }
                 return SavedTab(id: tab.id, name: tab.name, tree: tab.tree, panes: panes, activePane: tab.activePane)
             }
-            return SavedProject(id: project.id, name: project.name, path: project.path, tabs: tabs, activeTab: project.activeTabIndex)
+            return SavedProject(id: project.id, name: project.name, path: project.path, tabs: tabs, activeTab: project.activeTabIndex, identity: project.identity)
         }
         return state
     }
@@ -337,8 +354,8 @@ final class WorkspaceStore: TerminalPaneDelegate {
 
     // MARK: Panes
 
-    private func makePane(id: UUID, cwd: String, command: String? = nil) -> TerminalPane {
-        let pane = TerminalPane(id: id, cwd: cwd, font: font, fontSmoothing: fontSmoothing, command: command)
+    private func makePane(id: UUID, in project: Project, cwd: String, command: String? = nil) -> TerminalPane {
+        let pane = TerminalPane(id: id, cwd: cwd, identity: project.identity, font: font, fontSmoothing: fontSmoothing, command: command)
         pane.terminal.optionAsMetaKey = optionAsMeta
         pane.showsActivityLine = showActivityLine
         pane.delegate = self
@@ -355,7 +372,7 @@ final class WorkspaceStore: TerminalPaneDelegate {
                 let agent = saved.agentName ?? agentCommand
                 command = AgentCommand.resume(agent, last: resumed.insert(agent + "\n" + saved.cwd).inserted)
             }
-            tab.panes[id] = makePane(id: id, cwd: saved.cwd, command: command)
+            tab.panes[id] = makePane(id: id, in: project, cwd: saved.cwd, command: command)
         }
         tab.saved = [:]
     }
@@ -370,7 +387,7 @@ final class WorkspaceStore: TerminalPaneDelegate {
 
     /// There is always a project: without any, a terminal in your home folder.
     private func addHomeIfEmpty() {
-        if projects.isEmpty { projects = [Project(name: "Home", path: NSHomeDirectory())] }
+        if projects.isEmpty { projects = [Project(name: "Home", path: NSHomeDirectory(), identity: .automatic(name: "Home", taken: []))] }
     }
 
     /// Gives the active project a terminal if it has none. Only for launching and switching projects: closing the last
@@ -385,7 +402,8 @@ final class WorkspaceStore: TerminalPaneDelegate {
             selectProject(existing)
             return
         }
-        let project = Project(name: (standardized as NSString).lastPathComponent, path: standardized)
+        let name = (standardized as NSString).lastPathComponent
+        let project = Project(name: name, path: standardized, identity: .automatic(name: name, taken: projects.map(\.identity)))
         project.branch = GitHead.branch(at: standardized)
         projects.append(project)
         addTab(to: project)
@@ -403,8 +421,29 @@ final class WorkspaceStore: TerminalPaneDelegate {
     }
 
     func selectProject(offset: Int) {
-        guard let index = projects.firstIndex(where: { $0.id == activeProjectID }), projects.count > 1 else { return }
-        selectProject(projects[(index + offset + projects.count) % projects.count])
+        guard let index = projects.firstIndex(where: { $0.id == activeProjectID }),
+              let target = Switching.step(from: index, by: offset, count: projects.count) else { return }
+        selectProject(projects[target])
+    }
+
+    /// Goes back to the project you were in before this one; again returns here.
+    @discardableResult
+    func selectLastProject() -> Bool {
+        guard let id = recent.previous(to: activeProjectID, among: projects.map(\.id)), let project = projects.first(where: { $0.id == id }) else { return false }
+        selectProject(project)
+        return true
+    }
+
+    func setIdentity(_ identity: ProjectIdentity, of project: Project) {
+        guard project.identity != identity else { return }
+        project.identity = identity
+        changed()
+    }
+
+    /// Picks a look for the project that no other one has, as long as there are any left.
+    func setAutomaticIdentity(of project: Project) {
+        let others = projects.filter { $0 !== project }.map(\.identity)
+        setIdentity(.automatic(name: project.name, taken: others), of: project)
     }
 
     func renameProject(_ project: Project, to name: String) {
@@ -421,17 +460,22 @@ final class WorkspaceStore: TerminalPaneDelegate {
         changed()
     }
 
+    /// Puts a project at another place in the list; ⌘1–⌘9 follow the list.
+    func moveProject(_ project: Project, to target: Int) {
+        guard let index = projects.firstIndex(where: { $0 === project }), projects.indices.contains(target), index != target else { return }
+        projects.insert(projects.remove(at: index), at: target)
+        changed()
+    }
+
     func removeProjects(_ ids: Set<UUID>) {
         let removed = projects.filter { ids.contains($0.id) }
         guard !removed.isEmpty else { return }
-        let activeIndex = projects.firstIndex { $0.id == activeProjectID } ?? 0
-        // The next project that stays takes over, or else the one before.
-        let successor = projects[activeIndex...].first { !ids.contains($0.id) } ?? projects[..<activeIndex].last { !ids.contains($0.id) }
+        let successor = Switching.successor(of: activeProjectID, in: projects.map(\.id), removing: ids)
         removed.flatMap(\.livePanes).forEach { $0.terminate() }
         projects.removeAll { ids.contains($0.id) }
         addHomeIfEmpty()
         if !projects.contains(where: { $0.id == activeProjectID }) {
-            activeProjectID = (successor ?? projects.first)?.id
+            activeProjectID = successor ?? projects.first?.id
             openTerminalIfNone()
         }
         changed()
@@ -443,7 +487,7 @@ final class WorkspaceStore: TerminalPaneDelegate {
     private func addTab(to project: Project, cwd: String? = nil, command: String? = nil) -> Tab {
         let paneID = UUID()
         let tab = Tab(tree: .leaf(paneID), saved: [:], activePane: paneID)
-        tab.panes[paneID] = makePane(id: paneID, cwd: cwd ?? project.path, command: command)
+        tab.panes[paneID] = makePane(id: paneID, in: project, cwd: cwd ?? project.path, command: command)
         let index = project.tabs.isEmpty ? 0 : min(project.activeTabIndex + 1, project.tabs.count)
         project.tabs.insert(tab, at: index)
         project.activeTabIndex = index
@@ -466,8 +510,8 @@ final class WorkspaceStore: TerminalPaneDelegate {
     }
 
     func selectTab(offset: Int) {
-        guard let project = activeProject, project.tabs.count > 1 else { return }
-        selectTab((project.activeTabIndex + offset + project.tabs.count) % project.tabs.count)
+        guard let project = activeProject, let target = Switching.step(from: project.activeTabIndex, by: offset, count: project.tabs.count) else { return }
+        selectTab(target)
     }
 
     func renameTab(_ tab: Tab, to name: String) {
@@ -498,7 +542,7 @@ final class WorkspaceStore: TerminalPaneDelegate {
         overviewShown = false
         let id = UUID()
         tab.tree = tab.tree.inserting(id, beside: current.id, axis: axis)
-        tab.panes[id] = makePane(id: id, cwd: current.cwd)
+        tab.panes[id] = makePane(id: id, in: project, cwd: current.cwd)
         tab.activePane = id
         tab.zoomed = false
         changed()
@@ -567,17 +611,20 @@ final class WorkspaceStore: TerminalPaneDelegate {
     /// Jumps to the next agent waiting for you, searching forward from the current pane.
     @discardableResult
     func revealNextAttention() -> Bool {
-        let panes = allPanes
-        guard !panes.isEmpty else { return false }
-        let start = activePane.flatMap { current in panes.firstIndex { $0 === current } } ?? -1
-        for step in 1...panes.count {
-            let pane = panes[(start + step + panes.count) % panes.count]
-            if pane.status == .attention {
-                reveal(pane)
-                return true
-            }
-        }
-        return false
+        reveal(nextIn: allPanes) { $0.status == .attention }
+    }
+
+    /// Walks through the agents of the project you are in, whatever they are doing.
+    @discardableResult
+    func revealNextAgentInProject() -> Bool {
+        reveal(nextIn: activeProject?.livePanes ?? [], where: \.isAgent)
+    }
+
+    private func reveal(nextIn panes: [TerminalPane], where matches: (TerminalPane) -> Bool) -> Bool {
+        let start = activePane.flatMap { current in panes.firstIndex { $0 === current } }
+        guard let index = Switching.next(after: start, count: panes.count, where: { matches(panes[$0]) }) else { return false }
+        reveal(panes[index])
+        return true
     }
 
     func changeFontSize(by delta: Double?) {
@@ -602,14 +649,14 @@ final class WorkspaceStore: TerminalPaneDelegate {
     }
 
     func setIcon(_ id: String) {
-        iconID = AppIcons.known(id)
+        iconID = AppIcon.known(id)
         AppIcons.apply(iconID, chosenNow: true)
         scheduleSave()
     }
 
     func setTransparency(_ value: Double) {
         transparency = min(max(value, SavedState.transparencyRange.lowerBound), SavedState.transparencyRange.upperBound)
-        Theme.opacity = Theme.opacity(forTransparency: transparency)
+        Theme.transparency = transparency
         allPanes.forEach { $0.applyTheme() }
         onChange?(.theme)
         scheduleSave()

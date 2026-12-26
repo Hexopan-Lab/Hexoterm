@@ -1,4 +1,5 @@
-// Draws the app icons you can choose in Settings: near-black shapes lit by an electric-blue AI spark, on a navy tile.
+// Draws the app icons you can choose in Settings: near-black shapes lit by an electric-blue AI spark, on a navy tile,
+// and a few of them in other colors.
 // Writes Assets/Icons/<id>.png for each, and Assets/AppIcon.icns from the default one.
 // Run from the repository root: swift scripts/make-icons.swift [preview.png]
 import AppKit
@@ -135,7 +136,7 @@ func icon(light: CGPoint, _ body: (Painter) -> Void) -> CGImage {
     return cg.makeImage()!
 }
 
-// MARK: The icons (the ids match AppIcons.all in Theme.swift)
+// MARK: The icons (the ids match AppIcon.all in HexotermKit)
 
 let middle = p(512, 512), upperRight = p(760, 740)
 let defaultIcon = "orbit"
@@ -197,6 +198,83 @@ add("parallel") { a in
     a.panel(box(202, 220, 470, 404, 80), width: 12)
     a.flat(prompt(p(428, 414), 0.95))
 }
+
+add("agent-face", light: p(640, 800)) { a in
+    a.panel(box(168, 380, 90, 170, 40), width: 10)
+    a.panel(box(766, 380, 90, 170, 40), width: 10)
+    a.tube(line([p(512, 660), p(512, 750)], 24))
+    a.panel(box(214, 246, 596, 430, 130), width: 13)
+    a.neon(dot(p(512, 782), 44))
+    a.flat(line([p(338, 562), p(424, 490), p(338, 418)], 50))
+    a.flat(box(632, 412, 62, 156, 20))
+    a.flat(line([p(462, 336), p(562, 336)], 40))
+}
+
+add("command-spark") { a in
+    let s: CGFloat = 118, r: CGFloat = 86
+    // Each loop is a circle missing the quarter that faces the middle, joined to the square by two short straights.
+    let loops = CGMutablePath()
+    loops.addRect(CGRect(x: 512 - s, y: 512 - s, width: s * 2, height: s * 2))
+    for (x, y) in [(1, 1), (-1, 1), (-1, -1), (1, -1)] as [(CGFloat, CGFloat)] {
+        var turn = CGAffineTransform(translationX: 512, y: 512).scaledBy(x: x, y: y)
+        let loop = CGMutablePath()
+        loop.move(to: p(s, s))
+        loop.addLine(to: p(s, s + r))
+        loop.addArc(center: p(s + r, s + r), radius: r, startAngle: .pi, endAngle: -.pi / 2, clockwise: true)
+        loop.closeSubpath()
+        loops.addPath(loop.copy(using: &turn)!)
+    }
+    a.tube(loops.copy(strokingWithWidth: 50, lineCap: .round, lineJoin: .round, miterLimit: 1).normalized())
+    a.neon(spark(middle, 80), strength: 0.8)
+}
+
+add("hive", light: p(622, 702)) { a in
+    for angle in [120, 180, 240, 300, 0] as [CGFloat] {
+        a.panel(hexagon(p(512 + 220 * cos(angle * .pi / 180), 512 + 220 * sin(angle * .pi / 180)), 112, 20), width: 9, strength: 0.55)
+    }
+    a.panel(hexagon(middle, 112, 20), width: 10, strength: 0.8)
+    a.flat(prompt(p(512, 514), 0.44))
+    let agent = p(622, 512 + 220 * sin(.pi / 3))
+    a.neon(hexagon(agent, 112, 20), sky)
+    a.flat(spark(agent, 74), hot)
+}
+
+add("agent-chat") { a in
+    let tail = CGMutablePath()
+    tail.addLines(between: [p(290, 400), p(280, 214), p(470, 340)])
+    tail.closeSubpath()
+    let softTail = tail.union(a.edge(tail, 30))
+    a.panel(box(196, 316, 632, 456, 170).union(softTail), width: 13)
+    a.flat(line([p(330, 632), p(424, 544), p(330, 456)], 56))
+    a.neon(dot(p(530, 544), 32), sky, strength: 0.5)
+    a.neon(dot(p(622, 544), 32), rgb(160, 205, 251), strength: 0.6)
+    a.neon(dot(p(714, 544), 32), hot, strength: 0.7)
+}
+
+add("neural-prompt", light: p(560, 560)) { a in
+    let nodes = [p(270, 752), p(415, 632), p(560, 512), p(415, 392), p(270, 272)]
+    let inner = p(270, 512)
+    a.tube(line([nodes[1], inner, nodes[3]], 10).union(line([nodes[0], inner, nodes[4]], 10)).union(line([inner, nodes[2]], 10)))
+    a.tube(line(nodes, 28))
+    a.tube(line([p(600, 272), p(764, 272)], 28))
+    for (node, radius) in [(nodes[0], 46), (nodes[1], 34), (nodes[3], 34), (nodes[4], 46), (inner, 28), (p(600, 272), 34), (p(764, 272), 46)] as [(CGPoint, CGFloat)] {
+        a.neon(dot(node, radius), ice, strength: 0.6)
+    }
+    a.neon(spark(nodes[2], 128))
+}
+
+/// The same drawing in another color; the angle turns blue around the color wheel.
+func tint(_ id: String, _ source: String, degrees: Double, saturation: Double = 1, brightness: Double = 0) {
+    let image = CIImage(cgImage: icons[source]!)
+        .applyingFilter("CIHueAdjust", parameters: [kCIInputAngleKey: degrees * .pi / 180])
+        .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: saturation, kCIInputBrightnessKey: brightness])
+    icons[id] = ciContext.createCGImage(image, from: canvas, format: .RGBA8, colorSpace: sRGB)!
+}
+tint("ember-prompt", "hex-prompt", degrees: 165)
+tint("evergreen-hive", "hive", degrees: -80)
+tint("violet-spark", "prompt-spark", degrees: 45)
+tint("rose-face", "agent-face", degrees: 105)
+tint("teal-orbit", "orbit", degrees: -40)
 
 // MARK: Output
 

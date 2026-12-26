@@ -6,6 +6,9 @@ struct PaletteItem {
     var subtitle: String
     /// Nil hides the dot (commands); .some(nil) draws the "not started" ring.
     var status: PaneStatus??
+    var failed = false
+    /// The look of the project it belongs to; nil for commands.
+    var identity: ProjectIdentity?
     var run: () -> Void
 }
 
@@ -158,20 +161,25 @@ private final class PaletteListView: FlippedView {
         NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
         for (index, item) in rows.enumerated() {
             let frame = NSRect(x: 0, y: CGFloat(index) * 40 + 4, width: bounds.width, height: 40)
+            let color = item.identity.map(Theme.color)
             if index == selected {
-                Theme.selected.setFill()
+                (color?.withAlphaComponent(0.18) ?? Theme.selected).setFill()
                 NSBezierPath(roundedRect: frame.insetBy(dx: 8, dy: 1), xRadius: 8, yRadius: 8).fill()
             }
-            var x: CGFloat = 22
-            if let status = item.status {
-                Draw.statusDot(status, center: NSPoint(x: 28, y: frame.midY), pulse: false)
-                x = 46
+            // Everything lines up behind the project marks; commands have none.
+            let x: CGFloat = 54
+            if let identity = item.identity {
+                Draw.projectMark(identity, in: NSRect(x: 20, y: frame.midY - 12, width: 24, height: 24), filled: index == selected)
             }
             let titleFont = Theme.ui(13, .medium)
             let titleWidth = min(Draw.width(of: item.title, font: titleFont), bounds.width * 0.6)
             Draw.text(item.title, in: NSRect(x: x, y: frame.minY + 11, width: titleWidth, height: 18), font: titleFont, color: Theme.text)
-            let subtitleX = x + titleWidth + 12
-            Draw.text(item.subtitle, in: NSRect(x: subtitleX, y: frame.minY + 12, width: max(0, bounds.width - subtitleX - 22), height: 16), font: Theme.ui(12), color: Theme.textFaint, alignment: .right)
+            let subtitleFont = Theme.ui(12)
+            let dotRoom: CGFloat = item.status == nil ? 0 : 18
+            let subtitleWidth = min(Draw.width(of: item.subtitle, font: subtitleFont) + 2, max(0, bounds.width - x - titleWidth - 12 - dotRoom - 22))
+            let subtitleX = bounds.width - 22 - subtitleWidth
+            Draw.text(item.subtitle, in: NSRect(x: subtitleX, y: frame.minY + 12, width: subtitleWidth, height: 16), font: subtitleFont, color: Theme.textFaint, alignment: .right)
+            if let status = item.status { Draw.statusDot(status, failed: item.failed, center: NSPoint(x: subtitleX - 11, y: frame.midY), pulse: false) }
         }
     }
 }

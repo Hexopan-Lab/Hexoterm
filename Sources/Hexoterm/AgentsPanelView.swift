@@ -3,11 +3,12 @@ import HexotermKit
 
 /// What an agent is doing, in the words the sidebar monitor uses.
 enum AgentState {
-    case needsYou, running, sleeping, stopped
+    case needsYou, error, running, sleeping, stopped
 
     var label: String {
         switch self {
         case .needsYou: "needs you"
+        case .error: "error"
         case .running: "running"
         case .sleeping: "sleeping"
         case .stopped: "stopped"
@@ -16,7 +17,8 @@ enum AgentState {
 
     var priority: Int {
         switch self {
-        case .needsYou: 3
+        case .needsYou: 4
+        case .error: 3
         case .running: 2
         case .sleeping: 1
         case .stopped: 0
@@ -25,20 +27,19 @@ enum AgentState {
 
     var paneStatus: PaneStatus? {
         switch self {
-        case .needsYou: .attention
+        case .needsYou, .error: .attention
         case .running: .working
         case .sleeping: .idle
         case .stopped: nil
         }
     }
 
-    var color: NSColor { paneStatus.map { Theme.color(for: $0) } ?? Theme.textFaint }
+    var color: NSColor { self == .error ? Theme.error : paneStatus.map { Theme.color(for: $0) } ?? Theme.textFaint }
 }
 
 struct AgentEntry {
     let pane: TerminalPane
-    let project: String
-    let branch: String?
+    let project: Project
     let state: AgentState
 
     var name: String { pane.agentName ?? pane.exitedAgent ?? "agent" }
@@ -87,7 +88,7 @@ final class AgentsPanelView: FlippedView {
         var found: [(entry: AgentEntry, order: Int)] = []
         for project in store.projects {
             for pane in project.livePanes {
-                if let state = pane.agentState { found.append((AgentEntry(pane: pane, project: project.name, branch: project.branch, state: state), found.count)) }
+                if let state = pane.agentState { found.append((AgentEntry(pane: pane, project: project, state: state), found.count)) }
             }
         }
         return found.sorted { ($0.entry.state.priority, $1.order) > ($1.entry.state.priority, $0.order) }.map(\.entry)
@@ -108,7 +109,7 @@ final class AgentsPanelView: FlippedView {
             rows[index].refresh()
         }
         if countChanged { needsLayout = true }
-        let summary = [AgentState.running, .sleeping, .needsYou, .stopped].map { "\(count($0))" }.joined(separator: ",")
+        let summary = [AgentState.running, .sleeping, .needsYou, .stopped, .error].map { "\(count($0))" }.joined(separator: ",")
         if summary != drawnSummary {
             drawnSummary = summary
             needsDisplay = true
@@ -127,6 +128,13 @@ final class AgentsPanelView: FlippedView {
 
     override func draw(_ dirtyRect: NSRect) {
         Draw.text("AGENTS  \(entries.count)", in: NSRect(x: 16, y: 6, width: bounds.width - 32, height: 14), font: Theme.ui(10, .semibold), color: Theme.textFaint)
+        // Rare, so it only takes room when there are any.
+        let failed = count(.error)
+        if failed > 0 {
+            let label = "\(failed) error\(failed == 1 ? "" : "s")", font = Theme.ui(11, .semibold)
+            let width = Draw.width(of: label, font: font) + 2
+            Draw.text(label, in: NSRect(x: bounds.width - 18 - width, y: 5, width: width, height: 15), font: font, color: Theme.error, alignment: .right)
+        }
         guard !entries.isEmpty else {
             Draw.text("No agents running", in: NSRect(x: 16, y: 28, width: bounds.width - 32, height: 16), font: Theme.ui(11), color: Theme.textDim)
             return
@@ -154,7 +162,7 @@ final class AgentRowView: FlippedView {
     /// Redraws only if what it shows has changed since last time.
     func refresh() {
         guard let entry else { return }
-        let now = "\(entry.name)|\(entry.project)|\(entry.state)|\(entry.pane.activity)|\(entry.load)|\(entry.state == .running && store.pulse)"
+        let now = "\(entry.name)|\(entry.project.name)|\(entry.project.identity)|\(entry.state)|\(entry.pane.activity)|\(entry.load)|\(entry.state == .running && store.pulse)"
         if now != drawn {
             drawn = now
             needsDisplay = true
@@ -190,15 +198,20 @@ final class AgentRowView: FlippedView {
             Theme.hover.setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 8, dy: 1), xRadius: 7, yRadius: 7).fill()
         }
-        Draw.statusDot(entry.state.paneStatus, center: NSPoint(x: 24, y: 13), pulse: store.pulse)
+        Draw.statusDot(entry.state.paneStatus, failed: entry.state == .error, center: NSPoint(x: 24, y: 13), pulse: store.pulse)
         let stateFont = Theme.ui(10, .medium)
         let stateWidth = Draw.width(of: entry.state.label, font: stateFont)
         Draw.text(entry.state.label, in: NSRect(x: bounds.width - 18 - stateWidth, y: 5, width: stateWidth + 2, height: 14), font: stateFont, color: entry.state.color, alignment: .right)
         let nameFont = Theme.ui(12, .semibold)
         let nameWidth = min(Draw.width(of: entry.name, font: nameFont), max(0, bounds.width - 70 - stateWidth))
         Draw.text(entry.name, in: NSRect(x: 38, y: 4, width: nameWidth + 2, height: 16), font: nameFont, color: Theme.text)
-        let projectX = 38 + nameWidth + 6
-        Draw.text(entry.project, in: NSRect(x: projectX, y: 5, width: max(0, bounds.width - projectX - stateWidth - 24), height: 15), font: Theme.ui(11), color: Theme.textDim)
+        let color = Theme.color(of: entry.project.identity)
+        let projectX = 38 + nameWidth + 8
+        let room = bounds.width - projectX - 17 - stateWidth - 24
+        if room > 16 {
+            Draw.symbol(entry.project.identity.icon.symbol, size: 9, color: color, center: NSPoint(x: projectX + 6, y: 12.5))
+            Draw.text(entry.project.name, in: NSRect(x: projectX + 17, y: 5, width: room, height: 15), font: Theme.ui(11), color: color)
+        }
         let loadFont = Theme.digits(10)
         let load = bounds.width < 200 ? "" : entry.load
         let loadWidth = load.isEmpty ? 0 : Draw.width(of: load, font: loadFont) + 2

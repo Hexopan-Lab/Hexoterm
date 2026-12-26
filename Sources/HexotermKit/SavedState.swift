@@ -46,13 +46,18 @@ public struct SavedProject: Codable, Equatable, Sendable {
     public var path: String
     public var tabs: [SavedTab]
     public var activeTab: Int
+    /// A ProjectColor and ProjectIcon. Optional, and plain text, so that files from older and newer versions still load.
+    public var color: String?
+    public var icon: String?
 
-    public init(id: UUID = UUID(), name: String, path: String, tabs: [SavedTab] = [], activeTab: Int = 0) {
+    public init(id: UUID = UUID(), name: String, path: String, tabs: [SavedTab] = [], activeTab: Int = 0, identity: ProjectIdentity? = nil) {
         self.id = id
         self.name = name
         self.path = path
         self.tabs = tabs
         self.activeTab = activeTab
+        color = identity?.color.rawValue
+        icon = identity?.icon.id
     }
 }
 

@@ -9,6 +9,8 @@ final class ActivityLineView: NSView {
     private let glint = CAGradientLayer()
     private var animatedWidth: CGFloat = 0
 
+    var color = Theme.accent { didSet { applyColor() } }
+
     var isRunning = false {
         didSet {
             guard isRunning != oldValue else { return }
@@ -26,7 +28,7 @@ final class ActivityLineView: NSView {
         glint.locations = [0, 0.55, 0.85, 1]
         layer?.addSublayer(glint)
         isHidden = true
-        applyTheme()
+        applyColor()
     }
 
     @available(*, unavailable)
@@ -34,9 +36,9 @@ final class ActivityLineView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func applyTheme() {
-        let accent = Theme.accent
-        let bright = accent.blended(withFraction: 0.6, of: .white) ?? accent
+    private func applyColor() {
+        let accent = color
+        let bright = Theme.isDark ? accent.blended(withFraction: 0.6, of: .white) ?? accent : accent
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer?.backgroundColor = accent.withAlphaComponent(0.10).cgColor

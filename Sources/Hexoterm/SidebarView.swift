@@ -9,6 +9,7 @@ final class SidebarView: FlippedView {
 
     private let goToButton = HoverButton(title: "Go to…")
     var onOverview: (() -> Void)?
+    var onStyle: ((Project) -> Void)?
 
     private let overviewButton = HoverButton(title: "Overview")
     private let addButton = HoverButton(title: "+")
@@ -24,6 +25,10 @@ final class SidebarView: FlippedView {
     private var rows: [ProjectRowView] = []
     /// The project last scrolled to, so that reloads never fight your own scrolling.
     private var revealedProject: UUID?
+    /// The row being dragged to another place, and how far below its top edge it was grabbed.
+    private var drag: (row: ProjectRowView, grab: CGFloat)?
+    /// While rows slide into place, layout must not put them there at once.
+    private var slides = 0
 
     /// With many projects the rows shrink to one line so that most of them fit on screen.
     static func isCompact(_ store: WorkspaceStore) -> Bool { store.projects.count > 10 }
@@ -129,6 +134,9 @@ final class SidebarView: FlippedView {
             } else {
                 let row = ProjectRowView(project: project, store: store)
                 row.onTick = { [weak self] in self?.toggleTick($0) }
+                row.onStyle = { [weak self] in self?.onStyle?($0) }
+                row.onDrag = { [weak self] in self?.dragRow($0, grab: $1, event: $2) }
+                row.onDrop = { [weak self] in self?.dropRow() }
                 list.addSubview(row)
                 rows.append(row)
             }
@@ -141,6 +149,62 @@ final class SidebarView: FlippedView {
         footer.needsDisplay = true
         needsLayout = true
         needsDisplay = true
+    }
+
+    /// The row of a project, scrolled into view; something to attach a popover to.
+    func row(of project: Project) -> NSView? {
+        layoutSubtreeIfNeeded()
+        guard let row = rows.first(where: { $0.project === project }) else { return nil }
+        list.scrollToVisible(row.frame)
+        return row
+    }
+
+    // MARK: Dragging a project to another place
+
+    /// The row follows the pointer, and the list changes as soon as it is over another place, so the ⌘ numbers are
+    /// always the ones you would get by letting go now.
+    private func dragRow(_ row: ProjectRowView, grab: CGFloat, event: NSEvent) {
+        guard ticked == nil, rows.count > 1, let index = rows.firstIndex(where: { $0 === row }) else { return }
+        if drag == nil {
+            drag = (row, grab)
+            row.isLifted = true
+            NSCursor.closedHand.push()
+        }
+        list.autoscroll(with: event)
+        let y = list.convert(event.locationInWindow, from: nil).y - grab
+        row.frame.origin.y = min(max(y, 0), CGFloat(rows.count - 1) * rowHeight)
+        let target = Switching.slot(at: row.frame.midY, rowHeight: rowHeight, count: rows.count)
+        guard target != index else { return }
+        rows.insert(rows.remove(at: index), at: target)
+        store.moveProject(row.project, to: target)
+        rows.forEach { $0.needsDisplay = true }
+        slideRows()
+    }
+
+    private func dropRow() {
+        guard let row = drag?.row else { return }
+        drag = nil
+        NSCursor.pop()
+        slideRows { row.isLifted = false }
+    }
+
+    private func slideRows(then finish: (@MainActor () -> Void)? = nil) {
+        slides += 1
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.16
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            for (index, row) in rows.enumerated() where row !== drag?.row { row.animator().frame = frame(ofRow: index) }
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                finish?()
+                self?.slides -= 1
+                self?.needsLayout = true
+            }
+        }
+    }
+
+    private func frame(ofRow index: Int) -> NSRect {
+        NSRect(x: 0, y: CGFloat(index) * rowHeight, width: bounds.width, height: rowHeight)
     }
 
     func refreshStatus() {
@@ -172,9 +236,8 @@ final class SidebarView: FlippedView {
         let wasVisible = activeRow.map { scrollView.documentVisibleRect.contains($0.frame) } ?? false
         scrollView.frame = NSRect(x: 0, y: listTop, width: bounds.width, height: max(0, available - agentsHeight - 8))
         list.frame = NSRect(x: 0, y: 0, width: bounds.width, height: max(CGFloat(rows.count) * rowHeight + 8, scrollView.frame.height))
-        for (index, row) in rows.enumerated() {
-            row.frame = NSRect(x: 0, y: CGFloat(index) * rowHeight, width: bounds.width, height: rowHeight)
-        }
+        guard drag == nil, slides == 0 else { return }
+        for (index, row) in rows.enumerated() { row.frame = frame(ofRow: index) }
         // Also when the panels below grow over a row that was in view.
         if let activeRow, wasVisible || activeRow.project.id != revealedProject, scrollView.frame.height > 0 {
             revealedProject = activeRow.project.id
@@ -216,6 +279,21 @@ final class ProjectRowView: FlippedView {
     /// Whether its checkbox is ticked; nil shows the status dot instead of a checkbox.
     var ticked: Bool? { didSet { if ticked != oldValue { needsDisplay = true } } }
     var onTick: ((Project) -> Void)?
+    var onStyle: ((Project) -> Void)?
+    /// Dragged by more than a few points: the row, where it was grabbed, and the event.
+    var onDrag: ((ProjectRowView, CGFloat, NSEvent) -> Void)?
+    var onDrop: (() -> Void)?
+    /// Drawn above the others while it is dragged.
+    var isLifted = false {
+        didSet {
+            wantsLayer = true
+            layer?.zPosition = isLifted ? 1 : 0
+            needsDisplay = true
+        }
+    }
+    private var press: NSPoint?
+    private var grab: CGFloat = 0
+    private var isDragging = false
     private var hovered = false { didSet { needsDisplay = true } }
     private var drawn = ""
 
@@ -223,7 +301,7 @@ final class ProjectRowView: FlippedView {
     func refresh() {
         let status = project.status
         let counts = [PaneStatus.attention, .working, .idle].map { "\(project.count($0))" }.joined(separator: ",")
-        let now = "\(project.name)|\(project.branch ?? "")|\(project.isLive)|\(status?.rawValue ?? "")|\(counts)|\(status == .working && store.pulse)"
+        let now = "\(project.name)|\(project.identity)|\(project.showsFailure)|\(project.failures)|\(project.branch ?? "")|\(project.isLive)|\(status?.rawValue ?? "")|\(counts)|\(status == .working && store.pulse)"
         if now != drawn {
             drawn = now
             needsDisplay = true
@@ -251,7 +329,25 @@ final class ProjectRowView: FlippedView {
     override func mouseExited(with event: NSEvent) { hovered = false }
 
     override func mouseDown(with event: NSEvent) {
+        press = ticked == nil ? event.locationInWindow : nil
         if ticked != nil { onTick?(project) } else { store.selectProject(project) }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let press else { return }
+        if !isDragging, abs(event.locationInWindow.y - press.y) < 4 { return }
+        if !isDragging {
+            isDragging = true
+            grab = convert(press, from: nil).y
+        }
+        onDrag?(self, grab, event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        press = nil
+        guard isDragging else { return }
+        isDragging = false
+        onDrop?()
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -262,6 +358,7 @@ final class ProjectRowView: FlippedView {
                 store.renameProject(project, to: name)
             }
         })
+        menu.addItem(actionItem("Color and Icon…") { [onStyle] in onStyle?(project) })
         menu.addItem(actionItem("Reveal in Finder") {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: project.path)
         })
@@ -277,23 +374,42 @@ final class ProjectRowView: FlippedView {
     override func draw(_ dirtyRect: NSRect) {
         let selected = store.activeProjectID == project.id && !store.overviewShown
         let compact = SidebarView.isCompact(store)
+        let color = Theme.color(of: project.identity)
         toolTip = PathDisplay.abbreviate(project.path)
-        if selected || hovered {
-            (selected ? Theme.selected : Theme.hover).setFill()
+        if isLifted {
+            // Solid, so that the rows it passes over do not show through.
+            let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 8, dy: compact ? 1 : 2), xRadius: 8, yRadius: 8)
+            Theme.card.setFill()
+            shape.fill()
+            color.withAlphaComponent(0.7).setStroke()
+            shape.lineWidth = 1
+            shape.stroke()
+        }
+        if selected {
+            color.withAlphaComponent(Theme.isDark ? 0.17 : 0.13).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 8, dy: compact ? 1 : 2), xRadius: 8, yRadius: 8).fill()
+        } else if hovered {
+            Theme.hover.setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 8, dy: compact ? 1 : 2), xRadius: 8, yRadius: 8).fill()
         }
 
         let status = project.status
-        let mark = NSPoint(x: 26, y: bounds.height / 2)
+        let mark = NSPoint(x: 22, y: bounds.height / 2)
         if let ticked {
             Draw.checkbox(ticked, center: mark)
         } else {
-            Draw.statusDot(project.isLive ? status ?? .shell : nil, center: mark, pulse: store.pulse)
+            Draw.statusDot(project.isLive ? status ?? .shell : nil, failed: project.showsFailure, center: mark, pulse: store.pulse)
         }
+        let side: CGFloat = compact ? 19 : 24
+        Draw.projectMark(project.identity, in: NSRect(x: 34, y: (bounds.height - side) / 2, width: side, height: side), filled: selected)
+        let textX = 34 + side + 9
 
         let waiting = project.count(.attention)
         let working = project.count(.working)
-        let ready = project.count(.idle)
+        // A failed agent counts as an error, not as waiting or ready.
+        let failed = project.failures
+        let asking = project.livePanes.count { $0.status == .attention && !$0.hasFailed }
+        let ready = project.livePanes.count { $0.status == .idle && !$0.hasFailed }
         var trailing: CGFloat = 18
         if waiting == 0, let index = store.projects.firstIndex(where: { $0 === project }), index < 9 {
             Draw.text("⌘\(index + 1)", in: NSRect(x: bounds.width - 50, y: (bounds.height - 13) / 2, width: 32, height: 14), font: Theme.ui(10, .medium), color: Theme.textFaint, alignment: .right)
@@ -304,7 +420,7 @@ final class ProjectRowView: FlippedView {
             let font = Theme.ui(10, .bold)
             let width = max(18, Draw.width(of: label, font: font) + 10)
             let pill = NSRect(x: bounds.width - 18 - width, y: (bounds.height - 16) / 2, width: width, height: 16)
-            Theme.color(for: .attention).setFill()
+            (project.showsFailure ? Theme.error : Theme.color(for: .attention)).setFill()
             NSBezierPath(roundedRect: pill, xRadius: 8, yRadius: 8).fill()
             Draw.text(label, in: NSRect(x: pill.minX, y: pill.minY + 1.5, width: pill.width, height: 13), font: font, color: Theme.sidebar, alignment: .center)
             trailing += width + 8
@@ -312,25 +428,26 @@ final class ProjectRowView: FlippedView {
 
         var parts: [String] = []
         if working > 0 { parts.append("\(working) working") }
-        if waiting > 0 { parts.append("\(waiting) waiting") }
+        if asking > 0 { parts.append("\(asking) waiting") }
+        if failed > 0 { parts.append("\(failed) error\(failed == 1 ? "" : "s")") }
         if ready > 0 { parts.append("\(ready) ready") }
         let subtitle = parts.isEmpty ? project.branch.map { "⎇ " + $0 } ?? PathDisplay.abbreviate(project.path) : parts.joined(separator: " · ")
-        let subtitleColor = waiting > 0 ? Theme.color(for: .attention) : working > 0 ? Theme.color(for: .working) : Theme.textFaint
-        let width = max(0, bounds.width - 42 - trailing)
+        let subtitleColor = asking > 0 ? Theme.color(for: .attention) : failed > 0 ? Theme.error : working > 0 ? Theme.color(for: .working) : Theme.textFaint
+        let width = max(0, bounds.width - textX - trailing)
         if compact {
             let nameFont = Theme.ui(12.5, selected ? .semibold : .medium)
             let nameWidth = min(Draw.width(of: project.name, font: nameFont) + 2, width)
-            Draw.text(project.name, in: NSRect(x: 42, y: 5, width: nameWidth, height: 17), font: nameFont, color: selected ? Theme.text : Theme.text.withAlphaComponent(0.85))
-            let detail = parts.isEmpty ? project.branch ?? "" : working > 0 ? "\(working) working" : waiting > 0 ? "" : "\(ready) ready"
-            let detailX = 42 + nameWidth + 8
+            Draw.text(project.name, in: NSRect(x: textX, y: 5, width: nameWidth, height: 17), font: nameFont, color: selected ? Theme.text : Theme.text.withAlphaComponent(0.85))
+            let detail = parts.isEmpty ? project.branch ?? "" : working > 0 ? "\(working) working" : waiting > 0 ? "" : failed > 0 ? "\(failed) error\(failed == 1 ? "" : "s")" : "\(ready) ready"
+            let detailX = textX + nameWidth + 8
             // Half a word says nothing; leave a status out when it does not fit. Branch names may be cut.
             let room = width - nameWidth - 8
             if room > 34, parts.isEmpty || Draw.width(of: detail, font: Theme.ui(10.5)) <= room {
-                Draw.text(detail, in: NSRect(x: detailX, y: 6.5, width: 42 + width - detailX, height: 14), font: Theme.ui(10.5), color: parts.isEmpty ? Theme.textFaint : subtitleColor, alignment: .right)
+                Draw.text(detail, in: NSRect(x: detailX, y: 6.5, width: textX + width - detailX, height: 14), font: Theme.ui(10.5), color: parts.isEmpty ? Theme.textFaint : subtitleColor, alignment: .right)
             }
             return
         }
-        Draw.text(project.name, in: NSRect(x: 42, y: 7, width: width, height: 17), font: Theme.ui(13, selected ? .semibold : .medium), color: selected ? Theme.text : Theme.text.withAlphaComponent(0.85))
-        Draw.text(subtitle, in: NSRect(x: 42, y: 25, width: width, height: 14), font: Theme.ui(11), color: subtitleColor)
+        Draw.text(project.name, in: NSRect(x: textX, y: 7, width: width, height: 17), font: Theme.ui(13, selected ? .semibold : .medium), color: selected ? Theme.text : Theme.text.withAlphaComponent(0.85))
+        Draw.text(subtitle, in: NSRect(x: textX, y: 25, width: width, height: 14), font: Theme.ui(11), color: subtitleColor)
     }
 }
