@@ -27,8 +27,8 @@ enum Draw {
     }
 
     /// The status dot. Working agents get a halo that alternates with pulse; nil draws a hollow "not started" ring.
-    static func statusDot(_ status: PaneStatus?, center: NSPoint, pulse: Bool) {
-        let color = Theme.color(for: status)
+    static func statusDot(_ status: PaneStatus?, failed: Bool = false, center: NSPoint, pulse: Bool) {
+        let color = failed ? Theme.error : Theme.color(for: status)
         guard let status else {
             let ring = NSBezierPath(ovalIn: NSRect(x: center.x - 3, y: center.y - 3, width: 6, height: 6))
             ring.lineWidth = 1.2
@@ -44,6 +44,39 @@ enum Draw {
         let radius: CGFloat = status == .shell ? 2.5 : 3.5
         color.setFill()
         NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)).fill()
+    }
+
+    private static var symbols: [String: NSImage] = [:]
+
+    /// A tinted SF Symbol, centered on a point.
+    static func symbol(_ name: String, size: CGFloat, color: NSColor, center: NSPoint) {
+        let key = "\(name) \(size) \(color)"
+        if symbols[key] == nil {
+            // Themes and projects use few colors; this only guards against growing forever.
+            if symbols.count > 500 { symbols = [:] }
+            let found = NSImage(systemSymbolName: name, accessibilityDescription: nil) ?? NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil)
+            guard let shape = found?.withSymbolConfiguration(.init(pointSize: size, weight: .semibold)) else { return }
+            // Colored as one shape: a palette color would also fill the parts that are meant to stay see-through.
+            symbols[key] = NSImage(size: shape.size, flipped: false) { rect in
+                shape.draw(in: rect)
+                color.setFill()
+                rect.fill(using: .sourceAtop)
+                return true
+            }
+        }
+        guard let image = symbols[key] else { return }
+        let rect = NSRect(x: center.x - image.size.width / 2, y: center.y - image.size.height / 2, width: image.size.width, height: image.size.height)
+        image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+
+    /// The mark of a project: its icon on a square of its color, filled in for the project you are in.
+    /// Square, so that it is never mistaken for a status dot.
+    static func projectMark(_ project: ProjectIdentity, in rect: NSRect, filled: Bool = false) {
+        let color = Theme.color(of: project)
+        color.withAlphaComponent(filled ? 1 : Theme.isDark ? 0.20 : 0.14).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: rect.width * 0.27, yRadius: rect.width * 0.27).fill()
+        let ink = filled ? (Theme.isDark ? NSColor.black.withAlphaComponent(0.8) : .white) : color
+        symbol(project.icon.symbol, size: (rect.width * 0.5).rounded(), color: ink, center: NSPoint(x: rect.midX, y: rect.midY))
     }
 
     static func bar(_ fraction: Double, in track: NSRect, color: NSColor? = nil) {

@@ -260,19 +260,20 @@ final class OverviewCanvas: FlippedView {
     private func drawCard(_ entry: AgentEntry, _ index: Int) {
         let rect = cards[index]
         let focused = window?.firstResponder === self && index == selected
-        panel(rect, highlighted: hovered == index, outline: focused ? Theme.accent.withAlphaComponent(0.7) : entry.state == .needsYou ? entry.state.color.withAlphaComponent(0.6) : nil)
+        panel(rect, highlighted: hovered == index, outline: focused ? Theme.accent.withAlphaComponent(0.7) : entry.state == .needsYou || entry.state == .error ? entry.state.color.withAlphaComponent(0.6) : nil)
         let x = rect.minX + 14, right = rect.maxX - 14
-        Draw.statusDot(entry.state.paneStatus, center: NSPoint(x: x + 4, y: rect.minY + 20), pulse: store.pulse)
+        Draw.projectMark(entry.project.identity, in: NSRect(x: x, y: rect.minY + 9, width: 22, height: 22), filled: entry.project === store.activeProject)
         let stateFont = Theme.digits(11, .medium)
         let state = entry.state == .stopped ? "stopped" : entry.state.label + " " + TimeFormat.short(Date().timeIntervalSince(entry.pane.statusSince))
         let stateWidth = Draw.width(of: state, font: stateFont) + 2
         Draw.text(state, in: NSRect(x: right - stateWidth, y: rect.minY + 13, width: stateWidth, height: 15), font: stateFont, color: entry.state.color, alignment: .right)
-        Draw.text(entry.project, in: NSRect(x: x + 18, y: rect.minY + 11, width: max(0, right - stateWidth - x - 26), height: 17), font: Theme.ui(13, .semibold), color: Theme.text)
+        Draw.statusDot(entry.state.paneStatus, failed: entry.state == .error, center: NSPoint(x: right - stateWidth - 9, y: rect.minY + 20), pulse: store.pulse)
+        Draw.text(entry.project.name, in: NSRect(x: x + 30, y: rect.minY + 11, width: max(0, right - stateWidth - 22 - x - 30), height: 17), font: Theme.ui(13, .semibold), color: Theme.color(of: entry.project.identity))
         Draw.text(entry.pane.activity, in: NSRect(x: x, y: rect.minY + 36, width: right - x, height: 16), font: Theme.ui(12), color: Theme.textDim)
         let load = entry.load
         let loadWidth = load.isEmpty ? 0 : Draw.width(of: load, font: Theme.digits(11)) + 2
         Draw.text(load, in: NSRect(x: right - loadWidth, y: rect.minY + 61, width: loadWidth, height: 15), font: Theme.digits(11), color: Theme.textDim, alignment: .right)
-        let identity = entry.name + (entry.branch.map { "  ⎇ " + $0 } ?? "")
+        let identity = entry.name + (entry.project.branch.map { "  ⎇ " + $0 } ?? "")
         Draw.text(identity, in: NSRect(x: x, y: rect.minY + 61, width: max(0, right - x - loadWidth - 10), height: 15), font: Theme.ui(11), color: Theme.textFaint)
     }
 }

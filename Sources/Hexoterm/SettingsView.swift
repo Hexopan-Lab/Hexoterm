@@ -146,8 +146,8 @@ private struct AppearancePage: View {
             .padding(14)
         }
         SettingsSection("App icon", note: "Shown in the Dock, also after you quit.") {
-            HStack(alignment: .top, spacing: 4) {
-                ForEach(AppIcons.all, id: \.id) { icon in
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 4)], spacing: 12) {
+                ForEach(AppIcon.all, id: \.id) { icon in
                     IconTile(id: icon.id, name: icon.name, selected: icon.id == model.store.iconID) {
                         model.change { $0.setIcon(icon.id) }
                     }
@@ -156,7 +156,7 @@ private struct AppearancePage: View {
             .padding(10)
         }
         SettingsSection("Window") {
-            SettingsRow("Transparency", detail: "Shows the desktop behind the window.") {
+            SettingsRow("Transparency", detail: Theme.isDark ? "Shows the desktop behind the window." : "Light themes stay almost solid, so that dark text is easy to read.") {
                 ValueSlider(value: model.binding(\.transparency) { $0.setTransparency($1) }, range: SavedState.transparencyRange, text: "\(Int((model.store.transparency * 100).rounded()))%", name: "Transparency")
             }
             RowDivider()

@@ -9,12 +9,15 @@ final class TabBarView: FlippedView {
 
     private var items: [TabItemView] = []
     private let addButton = HoverButton(title: "+")
+    /// Which project these tabs belong to; a click changes how it looks.
+    let projectChip: ProjectChipView
     /// One button per installed agent: a new tab in this project with the agent running.
     private let agentButtons: [HoverButton]
     private static let agentWidth: CGFloat = 58
 
     init(store: WorkspaceStore) {
         self.store = store
+        projectChip = ProjectChipView(store: store)
         agentButtons = store.installedAgents.enumerated().map { index, agent in
             let button = HoverButton(title: agent)
             button.font = Theme.ui(11, .medium)
@@ -27,6 +30,7 @@ final class TabBarView: FlippedView {
         wantsLayer = true
         layer?.backgroundColor = Theme.chromeFill.cgColor
         agentButtons.forEach(addSubview)
+        addSubview(projectChip)
         addButton.font = Theme.ui(16, .regular)
         addButton.toolTip = "New tab (⌘T)"
         addButton.onClick = { [weak self] in self?.store.newTab() }
@@ -59,6 +63,9 @@ final class TabBarView: FlippedView {
             items[index].needsDisplay = true
         }
         addButton.isHidden = store.activeProject == nil
+        projectChip.isHidden = store.activeProject == nil
+        projectChip.toolTip = store.activeProject.map { "\($0.name): change color and icon" }
+        projectChip.needsDisplay = true
         agentButtons.forEach { $0.needsDisplay = true }
         needsLayout = true
     }
@@ -69,7 +76,9 @@ final class TabBarView: FlippedView {
 
     override func layout() {
         super.layout()
-        let start = leadingInset + 8
+        let chipWidth = store.activeProject == nil ? 0 : projectChip.desiredWidth
+        projectChip.frame = NSRect(x: leadingInset + 8, y: 5, width: chipWidth, height: bounds.height - 10)
+        let start = leadingInset + 8 + chipWidth + 4
         let agentsWidth = CGFloat(agentButtons.count) * (Self.agentWidth + 6) + 8
         let showsAgents = store.activeProject != nil && bounds.width - start - agentsWidth > 260
         for (index, button) in agentButtons.enumerated() {
@@ -87,6 +96,40 @@ final class TabBarView: FlippedView {
         addButton.frame = NSRect(x: x + 2, y: 6, width: 28, height: bounds.height - 12)
     }
 
+}
+
+/// The mark of the active project at the start of the tab bar, with its name when the sidebar is not there to say it.
+final class ProjectChipView: FlippedView {
+    unowned let store: WorkspaceStore
+    var onClick: (() -> Void)?
+    private static let font = Theme.ui(12, .semibold)
+
+    init(store: WorkspaceStore) {
+        self.store = store
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+
+    var desiredWidth: CGFloat {
+        guard store.sidebarHidden, let project = store.activeProject else { return 28 }
+        return min(180, 28 + Draw.width(of: project.name, font: Self.font) + 12)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let project = store.activeProject else { return }
+        Draw.projectMark(project.identity, in: NSRect(x: 3, y: (bounds.height - 22) / 2, width: 22, height: 22), filled: true)
+        if store.sidebarHidden {
+            Draw.text(project.name, in: NSRect(x: 32, y: (bounds.height - 16) / 2, width: max(0, bounds.width - 36), height: 17), font: Self.font, color: Theme.color(of: project.identity))
+        }
+    }
 }
 
 final class TabItemView: FlippedView {
@@ -121,7 +164,7 @@ final class TabItemView: FlippedView {
     /// Redraws only if what it shows has changed since last time.
     func refresh() {
         let status = tab.status
-        let now = "\(tab.title)|\(status?.rawValue ?? "")|\(status == .working && store.pulse)"
+        let now = "\(tab.title)|\(status?.rawValue ?? "")|\(tab.showsFailure)|\(status == .working && store.pulse)"
         if now != drawn {
             drawn = now
             needsDisplay = true
@@ -163,11 +206,17 @@ final class TabItemView: FlippedView {
 
     override func draw(_ dirtyRect: NSRect) {
         let selected = store.activeProject?.activeTabIndex == index && !store.overviewShown
-        if selected || hovered {
-            (selected ? Theme.selected : Theme.hover).setFill()
+        if selected, let project = store.activeProject {
+            let color = Theme.color(of: project.identity)
+            color.withAlphaComponent(Theme.isDark ? 0.20 : 0.13).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+            color.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 9, y: bounds.height - 2, width: max(0, bounds.width - 18), height: 2), xRadius: 1, yRadius: 1).fill()
+        } else if hovered {
+            Theme.hover.setFill()
             NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
         }
-        Draw.statusDot(tab.isLive ? tab.status ?? .shell : nil, center: NSPoint(x: 14, y: bounds.height / 2), pulse: store.pulse)
+        Draw.statusDot(tab.isLive ? tab.status ?? .shell : nil, failed: tab.showsFailure, center: NSPoint(x: 14, y: bounds.height / 2), pulse: store.pulse)
         let font = Theme.ui(12, selected ? .medium : .regular)
         let lineHeight = ceil(font.ascender - font.descender)
         let trailing: CGFloat = hovered ? 28 : 10

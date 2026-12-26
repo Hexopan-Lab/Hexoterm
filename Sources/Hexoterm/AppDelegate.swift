@@ -1,5 +1,6 @@
 import AppKit
 import HexotermKit
+import Quartz
 import SwiftTerm
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
@@ -94,6 +95,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 case "next-project": store.selectProject(offset: 1)
                 case "prev-project": store.selectProject(offset: -1)
                 case "prev-tab": store.selectTab(offset: -1)
+                case "last-project": store.selectLastProject()
+                case "next-agent": store.revealNextAgentInProject()
+                case "next-attention": store.revealNextAttention()
+                case "style": controller.showActiveProjectStyle()
+                case _ where step.hasPrefix("look-"):
+                    // Diagnostics: look-violet-flame gives the active project that color and icon.
+                    let parts = step.split(separator: "-").map(String.init)
+                    if let project = store.activeProject, parts.count == 3, let color = ProjectColor(rawValue: parts[1]), let icon = ProjectIcon.named(parts[2]) {
+                        store.setIdentity(ProjectIdentity(color: color, icon: icon), of: project)
+                    }
+                case _ where step.hasPrefix("key-"):
+                    // Diagnostics: key-l and key-J press ⌘L and ⇧⌘J through the menu.
+                    let key = String(step.dropFirst(4)), shifted = key != key.lowercased()
+                    let codes: [String: UInt16] = ["d": 2, "1": 18, "2": 19, "3": 20, "4": 21, "p": 35, "l": 37, "j": 38]
+                    // Made from the key code, so that it carries the characters a real key press would.
+                    let press = CGEvent(keyboardEventSource: nil, virtualKey: codes[key.lowercased()] ?? 0, keyDown: true)
+                    press?.flags = shifted ? [.maskCommand, .maskShift] : .maskCommand
+                    let event = press.flatMap(NSEvent.init(cgEvent:))
+                    let start = ProcessInfo.processInfo.systemUptime
+                    // The views of the window get a key before the menu does.
+                    if let event, controller.window?.performKeyEquivalent(with: event) != true, NSApp.mainMenu?.performKeyEquivalent(with: event) != true { print("no menu item for", key) }
+                    controller.window?.displayIfNeeded()
+                    print("key", key, "took", String(format: "%.1f ms", (ProcessInfo.processInfo.systemUptime - start) * 1000))
                 case "overview": store.toggleOverview()
                 case "wait": try? await Task.sleep(for: .seconds(10))
                 case "hide-sidebar": controller.toggleSidebar()
@@ -106,6 +130,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                     // Diagnostics: click-120x300 clicks at that point, measured from the top left of the window.
                     let point = step.dropFirst(6).split(separator: "x").compactMap { Double($0) }
                     if point.count == 2 { controller.click(x: point[0], y: point[1]) }
+                case "return": store.activePane?.terminal.send(txt: "\r")
+                case _ where step.hasPrefix("cmdclick-") || step.hasPrefix("plainclick-"):
+                    // Diagnostics: like click-, and says whether a picture opened.
+                    let point = step.drop { $0 != "-" }.dropFirst().split(separator: "x").compactMap { Double($0) }
+                    if point.count == 2 { controller.click(x: point[0], y: point[1], modifiers: step.hasPrefix("cmd") ? .command : []) }
+                    try? await Task.sleep(for: .seconds(1))
+                    print("preview:", PicturePreview.shared.path ?? "none", "on:", controller.hitDescription(x: point.first ?? 0, y: point.last ?? 0), "visible:", QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible)
+                case _ where step.hasPrefix("file-") || step.hasPrefix("picture-"):
+                    // Diagnostics: file-<path> pastes a copied file, picture-<path> a copied picture, without using the clipboard.
+                    let path = String(step.drop { $0 != "-" }.dropFirst())
+                    let board = NSPasteboard.withUniqueName()
+                    if step.hasPrefix("file-") { board.writeObjects([NSURL(fileURLWithPath: path)]) }
+                    else if let data = FileManager.default.contents(atPath: path) { board.setData(data, forType: .png) }
+                    print("attached:", store.activePane?.terminal.attach(from: board) ?? false)
+                    board.releaseGlobally()
+                case _ where step.hasPrefix("drag-") || step.hasPrefix("hold-"):
+                    // Diagnostics: drag-120x200-120x400 drags from one point to the other; hold- does not let go.
+                    let points = step.dropFirst(5).split(separator: "-").map { $0.split(separator: "x").compactMap { Double($0) } }.filter { $0.count == 2 }
+                    if points.count == 2 { await controller.drag(from: NSPoint(x: points[0][0], y: points[0][1]), to: NSPoint(x: points[1][0], y: points[1][1]), hold: step.hasPrefix("hold-")) }
+                    print("order:", store.projects.map(\.name), "active:", store.activeProject?.name ?? "")
                 case "opacity-solid": store.setTransparency(0)
                 case _ where step.hasPrefix("theme-"): store.setTheme(String(step.dropFirst(6)))
                 case _ where step.hasPrefix("icon-"): store.setIcon(String(step.dropFirst(5)))
@@ -123,6 +167,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 showSettings()
                 // Diagnostics: HEXOTERM_SNAPSHOT_SETTINGS_PAGE picks the page (appearance, text, keyboard or agents).
                 settings?.show(page: ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_SETTINGS_PAGE"].flatMap(SettingsPage.init))
+                // Diagnostics: a height that shows the whole page.
+                if let height = ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT_SETTINGS_HEIGHT"].flatMap(Double.init) {
+                    settings?.window?.setContentSize(NSSize(width: 780, height: height))
+                }
                 try? await Task.sleep(for: .milliseconds(1200))
                 MainWindowController.writeSnapshot(of: settings?.window, to: settingsPath)
                 settings?.close()
@@ -132,15 +180,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 try? await Task.sleep(for: .milliseconds(300))
             }
             controller.writeSnapshot(to: path)
+            if let picker = controller.stylePopover?.contentViewController?.view.window { MainWindowController.writeSnapshot(of: picker, to: path + ".style.png") }
             let sidebar = store.sidebarHidden ? 0 : CGFloat(store.sidebarWidth)
-            print("hit tab:", controller.hitDescription(x: sidebar + 60, y: 19))
-            print("hit add:", controller.hitDescription(x: sidebar + 9 + 224 * CGFloat(store.activeProject?.tabs.count ?? 0) + 14, y: 19))
+            print("hit tab:", controller.hitDescription(x: sidebar + 90, y: 19))
+            print("hit add:", controller.hitDescription(x: sidebar + 9 + 224 * CGFloat(store.activeProject?.tabs.count ?? 0) + 46, y: 19))
             print("hit row:", controller.hitDescription(x: 60, y: 130))
             print("hit terminal:", controller.hitDescription(x: sidebar + 200, y: 300))
             print("status:", store.allPanes.map { "\($0.foregroundName ?? "-"):\($0.status.rawValue)" }, "badge:", NSApp.dockTile.badgeLabel ?? "none")
             print("usage:", store.allPanes.map { "\($0.foregroundName ?? "-"):\(Int(($0.usage.cpu * 100).rounded()))%:\(ByteFormat.memory($0.usage.memory))" })
             print("limits:", store.limits.shown.map { limits in "\(limits.agent) " + limits.windows.map { "\($0.label)=\(Int(($0.used * 100).rounded()))%" }.joined(separator: ",") })
             print("font:", store.font.fontName, store.font.pointSize, "smoothing:", store.fontSmoothing)
+            print("looks:", store.projects.map { "\($0.name)=\($0.identity.color.rawValue)/\($0.identity.icon.id)" })
             print("projects:", store.projects.map(\.name), "ticked:", controller.sidebar.ticked?.count ?? -1, "active:", store.activeProject?.name ?? "none", "cwd:", store.activePane?.cwd ?? "none")
             print("panes:", store.allPanes.count, "metal:", store.allPanes.map(\.terminal.isUsingMetalRenderer))
             NSApp.terminate(nil)
@@ -193,6 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             add(menu, "Split Down", #selector(splitDown), "d", [.command, .shift])
             menu.addItem(.separator())
             add(menu, "New Project…", #selector(addProject), "n")
+            add(menu, "Project Color and Icon…", #selector(styleProject))
             add(menu, "Remove Project…", #selector(removeProject))
             menu.addItem(.separator())
             add(menu, "Close Pane", #selector(closePane), "w")
@@ -224,7 +275,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             add(menu, "Go to…", #selector(showPalette), "p")
             add(menu, "Overview", #selector(toggleOverview), "o")
             add(menu, "Next Agent That Needs You", #selector(nextAttention), "j")
+            add(menu, "Next Agent in This Project", #selector(nextAgentInProject), "j", [.command, .shift])
             menu.addItem(.separator())
+            add(menu, "Last Project", #selector(lastProject), "l")
             add(menu, "Previous Project", #selector(previousProject), up, [.command, .shift])
             add(menu, "Next Project", #selector(nextProject), down, [.command, .shift])
             menu.addItem(.separator())
@@ -253,7 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(removeProject), #selector(newTab), #selector(newAgentTab(_:)):
+        case #selector(removeProject), #selector(styleProject), #selector(newTab), #selector(newAgentTab(_:)):
             return store.activeProject != nil
         case #selector(closePane):
             return store.activePane != nil || store.overviewShown || settings?.window?.isKeyWindow == true
@@ -290,12 +343,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc private func smallerText() { store.changeFontSize(by: -1) }
     @objc private func resetText() { store.changeFontSize(by: nil) }
     @objc private func showPalette() { controller.showPalette() }
-    @objc private func nextAttention() { if !store.revealNextAttention() { NSSound.beep() } }
-    @objc private func previousProject() { store.selectProject(offset: -1) }
-    @objc private func nextProject() { store.selectProject(offset: 1) }
+    @objc private func styleProject() { controller.showActiveProjectStyle() }
+    @objc private func nextAttention() { go { store.revealNextAttention() } }
+    @objc private func nextAgentInProject() { go { store.revealNextAgentInProject() } }
+    @objc private func lastProject() { go { store.selectLastProject() } }
+    @objc private func previousProject() { go { store.selectProject(offset: -1); return true } }
+    @objc private func nextProject() { go { store.selectProject(offset: 1); return true } }
+
+    /// Goes somewhere, out of the switcher if that is open, and beeps when there is nowhere to go.
+    private func go(_ action: () -> Bool) {
+        controller.closePalette()
+        if !action() { NSSound.beep() }
+    }
+
     @objc private func previousTab() { store.selectTab(offset: -1) }
     @objc private func nextTab() { store.selectTab(offset: 1) }
-    @objc private func selectProjectByNumber(_ sender: NSMenuItem) { store.selectProject(at: sender.tag - 1) }
+    @objc private func selectProjectByNumber(_ sender: NSMenuItem) { go { store.selectProject(at: sender.tag - 1); return true } }
     @objc private func previousPane() { store.cyclePane(offset: -1) }
     @objc private func nextPane() { store.cyclePane(offset: 1) }
     @objc private func paneLeft() { store.focusNeighbor(.left) }

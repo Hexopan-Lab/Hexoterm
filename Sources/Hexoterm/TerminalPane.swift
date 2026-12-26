@@ -1,6 +1,7 @@
 import AppKit
 import HexotermKit
 import os
+import Quartz
 import SwiftTerm
 
 /// Counts output batches on SwiftTerm's parse thread. The UI reads it twice a second,
@@ -35,6 +36,10 @@ final class TerminalDelegateProxy: TerminalViewDelegate {
     }
 
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+        view?.foundLink = true
+        if PicturePreview.shared.show(link: link) { return }
+        // Other links need ⌘, because a plain click on them belongs to the program.
+        if view?.isPlainClick == true { return }
         let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
             NSWorkspace.shared.open(URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath))
@@ -61,12 +66,16 @@ final class TerminalDelegateProxy: TerminalViewDelegate {
 final class HexTerminalView: LocalProcessTerminalView {
     weak var pane: TerminalPane?
     private var proxy: TerminalDelegateProxy?
+    private var pressPoint: NSPoint?
+    fileprivate private(set) var isPlainClick = false
+    fileprivate var foundLink = false
 
     override init(frame: CGRect, font: NSFont? = nil, options: TerminalOptions) {
         super.init(frame: frame, font: font, options: options)
         let proxy = TerminalDelegateProxy(view: self)
         self.proxy = proxy
         terminalDelegate = proxy
+        registerForDraggedTypes(Attachments.types)
     }
 
     @available(*, unavailable)
@@ -75,7 +84,66 @@ final class HexTerminalView: LocalProcessTerminalView {
     override func mouseDown(with event: NSEvent) {
         if window?.firstResponder !== self { window?.makeFirstResponder(self) }
         pane?.noteClick()
+        // ⌘-click is for links, so the program does not hear of it; every other click is the program's if it wants the mouse.
+        if event.modifierFlags.contains(.command) { allowMouseReporting = false }
+        pressPoint = event.locationInWindow
         super.mouseDown(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let moved = pressPoint.map { hypot($0.x - event.locationInWindow.x, $0.y - event.locationInWindow.y) > 3 } ?? true
+        pressPoint = nil
+        guard event.clickCount == 1, !moved, event.modifierFlags.isDisjoint(with: [.command, .shift, .option, .control]) else {
+            super.mouseUp(with: event)
+            allowMouseReporting = true
+            return
+        }
+        // A plain click opens the pictures that agents link, such as "[Image #1]". SwiftTerm looks for a link only in
+        // this mode, and keeps the click to itself if it finds one; the second call then tells the program about the
+        // release, which would otherwise think that the button is still down.
+        let mode = linkHighlightMode
+        isPlainClick = true
+        foundLink = false
+        linkHighlightMode = .always
+        super.mouseUp(with: event)
+        linkHighlightMode = mode
+        isPlainClick = false
+        if foundLink { super.mouseUp(with: event) }
+    }
+
+    // MARK: Pictures and files for the agent
+
+    override func paste(_ sender: Any) {
+        if !attach(from: .general) { super.paste(sender) }
+    }
+
+    /// Pastes the paths of files, or of a picture that has none yet. False if there is neither.
+    func attach(from pasteboard: NSPasteboard) -> Bool {
+        guard let text = Attachments.text(from: pasteboard) else { return false }
+        pasteText(text)
+        return true
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        sender.draggingPasteboard.availableType(from: Attachments.types) == nil ? [] : .copy
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        guard attach(from: sender.draggingPasteboard) else { return false }
+        window?.makeFirstResponder(self)
+        pane?.noteClick()
+        return true
+    }
+
+    // MARK: Quick Look
+
+    // AppKit calls these on the main thread, but does not say so in their declarations.
+    nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool { true }
+    nonisolated override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated { QLPreviewPanel.shared().dataSource = PicturePreview.shared }
+    }
+    nonisolated override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated { QLPreviewPanel.shared().dataSource = nil }
     }
 }
 
@@ -97,6 +165,10 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
     private let header = PaneHeaderView()
     private let dimmer = PassthroughView()
     private let activityLine = ActivityLineView()
+    private let edge = PaneEdgeView()
+
+    /// The look of the project this terminal belongs to.
+    var identity: ProjectIdentity { didSet { if identity != oldValue { applyIdentity() } } }
 
     private(set) var title = ""
     private(set) var cwd: String
@@ -117,6 +189,7 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         didSet {
             guard showsHeader != oldValue else { return }
             header.isHidden = !showsHeader
+            refreshChrome()
             needsLayout = true
         }
     }
@@ -138,6 +211,7 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
     private let counter = OutputCounter()
     private var lastCount: UInt64 = 0
     private var tracker = StatusTracker()
+    private var inbox = AgentReportInbox()
     private var lastInput: TimeInterval = 0
     private var bellPending = false
     private var samples = 0
@@ -146,8 +220,9 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
     private let shellName: String
 
     /// The command is typed into the shell once it is ready, so quitting the agent leaves you at a prompt.
-    init(id: UUID, cwd: String, font: NSFont, fontSmoothing: Bool, command: String? = nil) {
+    init(id: UUID, cwd: String, identity: ProjectIdentity, font: NSFont, fontSmoothing: Bool, command: String? = nil) {
         self.id = id
+        self.identity = identity
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: cwd, isDirectory: &isDirectory) && isDirectory.boolValue
         self.cwd = exists ? cwd : NSHomeDirectory()
@@ -179,7 +254,9 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
 
         dimmer.isHidden = true
         addSubview(dimmer)
+        addSubview(edge)
         addSubview(activityLine)
+        refreshChrome()
 
         let counter = counter
         terminal.setProcessOutputHandler { counter.bump() }
@@ -231,6 +308,9 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         environment["COLORTERM"] = "truecolor"
         environment["TERM_PROGRAM"] = "Hexoterm"
         environment["HEXOTERM_PANE"] = paneID.uuidString
+        // Hexoterm opens links (OSC 8) and draws pictures (Kitty graphics with placeholders), but agents only know a few
+        // terminals by name. Without this Claude Code leaves "[Image #1]" as plain text. Your own settings win.
+        for key in ["FORCE_HYPERLINK", "CLAUDE_CODE_FORCE_TERMINAL_IMAGES"] where environment[key] == nil { environment[key] = "1" }
         if environment["LANG"] == nil { environment["LANG"] = "en_US.UTF-8" }
         return environment.map { "\($0.key)=\($0.value)" }
     }
@@ -243,6 +323,7 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         header.frame = NSRect(x: 0, y: 0, width: bounds.width, height: Self.headerHeight)
         terminal.frame = NSRect(x: 8, y: top + 6, width: max(0, bounds.width - 12), height: max(0, bounds.height - top - 10))
         dimmer.frame = bounds
+        edge.frame = bounds
         activityLine.frame = NSRect(x: 0, y: 0, width: bounds.width, height: ActivityLineView.height)
     }
 
@@ -257,7 +338,7 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         }
         if ProcessInfo.processInfo.environment["HEXOTERM_NO_METAL"] == nil, !terminal.isUsingMetalRenderer {
             try? terminal.setUseMetal(true)
-            terminal.nativeBackgroundColor = NSColor.clear
+            terminal.nativeBackgroundColor = Theme.terminalBackground.withAlphaComponent(0)
         }
         if ProcessInfo.processInfo.environment["HEXOTERM_SNAPSHOT"] != nil {
             terminal.suspendsRenderingWhenNotVisible = false
@@ -280,30 +361,39 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
 
     func applyTheme() {
         // The pane paints the tinted background; the terminal on top leaves its default background clear.
+        // It keeps the color, with no opacity: programs ask for it (OSC 11) to choose between light and dark colors.
         layer?.backgroundColor = Theme.terminalFill.cgColor
         dimmer.layer?.backgroundColor = Theme.terminalBackground.withAlphaComponent(0.38).cgColor
         terminal.installColors(Theme.terminalPalette)
         terminal.nativeForegroundColor = Theme.terminalForeground
-        terminal.nativeBackgroundColor = NSColor.clear
+        terminal.nativeBackgroundColor = Theme.terminalBackground.withAlphaComponent(0)
         terminal.caretColor = Theme.cursor
         terminal.selectedTextBackgroundColor = Theme.selection
         terminal.updateColorScheme(Theme.isDark ? .dark : .light)
-        activityLine.applyTheme()
+        applyIdentity()
+    }
+
+    private func applyIdentity() {
+        activityLine.color = Theme.color(of: identity)
+        edge.color = Theme.color(of: identity)
         header.needsDisplay = true
     }
 
     private func refreshChrome() {
         dimmer.isHidden = isActivePane || !showsHeader
+        edge.isHidden = !isActivePane
+        edge.surrounds = showsHeader
         header.needsDisplay = true
     }
 
-    func refreshHeader() {
-        dimmer.isHidden = isActivePane || !showsHeader
-        header.needsDisplay = true
-    }
+    func refreshHeader() { refreshChrome() }
+
+    /// The agent here says that it failed, and has not moved on since.
+    var hasFailed: Bool { isAgent && inbox.current?.state == .error }
 
     /// What the sidebar monitor shows for this pane, or nil if no agent has run here.
     var agentState: AgentState? {
+        if hasFailed { return .error }
         if isAgent {
             switch status {
             case .attention: return .needsYou
@@ -314,11 +404,13 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         return exitedAgent == nil ? nil : .stopped
     }
 
-    /// A short line about what the agent is doing, taken from its terminal title.
+    /// A short line about what the agent is doing: why it stopped if it said so, or else its terminal title.
     var activity: String {
         if agentState == .stopped { return "exited" }
+        if isAgent, let explanation = inbox.current?.explanation { return explanation }
         let trimmed = title.drop { !($0.isLetter || $0.isNumber) }
         if !trimmed.isEmpty { return String(trimmed) }
+        if isAgent, let message = inbox.current?.message { return message }
         return status == .working ? "working…" : "waiting for you"
     }
 
@@ -383,6 +475,11 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
             changed = true
         }
 
+        if inbox.sampled(foreground: group) {
+            terminal.clearProgramStatus()
+            changed = true
+        }
+
         if isAgent {
             agentName = foregroundName
             exitedAgent = nil
@@ -400,7 +497,8 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
             recentInput: now - lastInput < 0.7,
             titleSpinner: Self.startsWithSpinner(title),
             seen: seen,
-            bell: bellPending
+            bell: bellPending,
+            report: inbox.current
         ))
         bellPending = false
         if next != status {
@@ -434,6 +532,16 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         delegate?.paneMetadataChanged(self)
     }
 
+    /// The agent says what it is doing (OSC 7501). The next sample turns it into a status.
+    func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus]) {
+        let reports = records.compactMap { record in
+            AgentReport.State(rawValue: record.state.rawValue).map { state in
+                AgentReport(state: state, reason: record.kind.flatMap { .init(rawValue: $0.rawValue) }, message: record.message ?? record.title)
+            }
+        }
+        if inbox.receive(reports) { delegate?.paneMetadataChanged(self) }
+    }
+
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
         guard let directory else { return }
         let path = URL(string: directory).flatMap { $0.scheme == "file" ? $0.path : nil } ?? directory
@@ -446,6 +554,41 @@ final class TerminalPane: FlippedView, LocalProcessTerminalViewDelegate {
         guard !exited else { return }
         exited = true
         delegate?.paneDidExit(self)
+    }
+}
+
+/// Marks the terminal that has the keyboard in the color of its project: a frame in a split, a line on top when it is alone.
+private final class PaneEdgeView: NSView {
+    var color = NSColor.clear { didSet { apply() } }
+    var surrounds = false { didSet { if surrounds != oldValue { apply() } } }
+    private let line = CALayer()
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.addSublayer(line)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        apply()
+    }
+
+    private func apply() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.borderColor = color.withAlphaComponent(0.85).cgColor
+        layer?.borderWidth = surrounds ? 1.5 : 0
+        line.isHidden = surrounds
+        line.backgroundColor = color.withAlphaComponent(0.55).cgColor
+        line.frame = CGRect(x: 0, y: 0, width: bounds.width, height: 1)
+        CATransaction.commit()
     }
 }
 
@@ -480,7 +623,7 @@ final class PaneHeaderView: FlippedView {
         Theme.chromeFill.setFill()
         bounds.fill()
 
-        Draw.statusDot(pane.status, center: NSPoint(x: 14, y: bounds.height / 2), pulse: pulse)
+        Draw.statusDot(pane.status, failed: pane.hasFailed, center: NSPoint(x: 14, y: bounds.height / 2), pulse: pulse)
         let font = Theme.ui(11, pane.isActivePane ? .medium : .regular)
         let directory = PathDisplay.abbreviate(pane.cwd)
         let directoryWidth = min(Draw.width(of: directory, font: Theme.ui(11)), bounds.width * 0.4)

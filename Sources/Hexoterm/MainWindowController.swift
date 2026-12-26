@@ -12,6 +12,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let overview: OverviewView
     private let resizeHandle = SidebarResizeHandle()
     private var palette: PaletteView?
+    private(set) var stylePopover: NSPopover?
     private weak var shownContainer: NSView?
 
     init(store: WorkspaceStore) {
@@ -52,6 +53,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         sidebar.onGoTo = { [weak self] in self?.showPalette() }
         sidebar.onOverview = { [weak store] in store?.toggleOverview() }
         sidebar.onAddProject = { [weak self] in self?.addProject() }
+        sidebar.onStyle = { [weak self] in self?.showStyle(of: $0) }
+        tabBar.projectChip.onClick = { [weak self] in self?.showActiveProjectStyle() }
         resizeHandle.onDrag = { [weak self] x in
             guard let self else { return }
             self.store.sidebarWidth = Double(min(max(x, 170), 460))
@@ -217,7 +220,30 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         view.activate()
     }
 
-    private func closePalette() {
+    func showActiveProjectStyle() { store.activeProject.map(showStyle) }
+
+    /// Opens the color and icon picker next to the project.
+    private func showStyle(of project: Project) {
+        stylePopover?.close()
+        let active = project === store.activeProject
+        guard let anchor = store.sidebarHidden ? (active ? tabBar.projectChip : nil) : sidebar.row(of: project) else { return }
+        let picker = ProjectStyleView(project: project, store: store)
+        let content = NSViewController()
+        content.view = picker
+        let popover = NSPopover()
+        popover.contentViewController = content
+        popover.contentSize = picker.frame.size
+        popover.behavior = .transient
+        popover.appearance = Theme.appearance
+        picker.onClose = { [weak popover] in popover?.close() }
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: store.sidebarHidden ? .minY : .maxX)
+        picker.window?.makeFirstResponder(picker)
+        stylePopover = popover
+    }
+
+    /// Also called before a shortcut goes somewhere else while the switcher is open.
+    func closePalette() {
+        guard palette != nil else { return }
         palette?.removeFromSuperview()
         palette = nil
         focusActivePane()
@@ -228,16 +254,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         var panes: [(priority: Int, item: PaletteItem)] = []
         for project in store.projects {
             for pane in project.livePanes where pane.isAgent || pane.status != .shell {
-                let item = PaletteItem(title: "\(project.name) › \(pane.displayTitle)", subtitle: pane.status.label, status: .some(pane.status)) { [weak self, weak pane] in
+                let item = PaletteItem(title: "\(project.name) › \(pane.displayTitle)", subtitle: [pane.agentName, pane.hasFailed ? "error" : pane.status.label].compactMap(\.self).joined(separator: " · "), status: .some(pane.status), failed: pane.hasFailed, identity: project.identity) { [weak self, weak pane] in
                     if let pane { self?.store.reveal(pane) }
                 }
                 panes.append((pane.status.priority, item))
             }
         }
         var items = panes.sorted { $0.priority > $1.priority }.map(\.item)
-        for project in store.projects {
+        for (index, project) in store.projects.enumerated() {
             let status: PaneStatus? = project.isLive ? project.status ?? .shell : nil
-            items.append(PaletteItem(title: project.name, subtitle: PathDisplay.abbreviate(project.path), status: .some(status)) { [weak self] in
+            let subtitle = PathDisplay.abbreviate(project.path) + (index < 9 ? "   ⌘\(index + 1)" : "")
+            items.append(PaletteItem(title: project.name, subtitle: subtitle, status: .some(status), failed: project.showsFailure, identity: project.identity) { [weak self] in
                 self?.store.selectProject(project)
             })
         }
@@ -246,6 +273,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             items.append(PaletteItem(title: "New Tab with \(agent)", subtitle: "⌥⌘\(index + 1)", status: nil) { [weak self] in self?.store.newTab(running: agent) })
         }
         items.append(PaletteItem(title: "New Tab", subtitle: "⌘T", status: nil) { [weak self] in self?.store.newTab() })
+        items.append(PaletteItem(title: "Last Project", subtitle: "⌘L", status: nil) { [weak self] in self?.store.selectLastProject() })
+        items.append(PaletteItem(title: "Project Color and Icon…", subtitle: "", status: nil) { [weak self] in self?.showActiveProjectStyle() })
         items.append(PaletteItem(title: "Add Project…", subtitle: "⌘N", status: nil) { [weak self] in self?.addProject() })
         return items
     }
@@ -269,15 +298,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     /// Clicks the view at a point given in top-left window coordinates; used by the diagnostics.
-    func click(x: CGFloat, y: CGFloat) {
+    func click(x: CGFloat, y: CGFloat, modifiers: NSEvent.ModifierFlags = []) {
         guard let window, let frameView = window.contentView?.superview else { return }
         let point = NSPoint(x: x, y: frameView.bounds.height - y)
         guard let view = frameView.hitTest(point) else { return }
         func event(_ type: NSEvent.EventType) -> NSEvent? {
-            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
         }
         if let down = event(.leftMouseDown) { view.mouseDown(with: down) }
         if let up = event(.leftMouseUp) { view.mouseUp(with: up) }
+    }
+
+    /// Drags with the mouse between two points given like in `click`, and lets go unless told to hold; used by the diagnostics.
+    func drag(from start: NSPoint, to end: NSPoint, hold: Bool) async {
+        guard let window, let frameView = window.contentView?.superview else { return }
+        func event(_ type: NSEvent.EventType, _ point: NSPoint) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: NSPoint(x: point.x, y: frameView.bounds.height - point.y), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+        }
+        guard let view = frameView.hitTest(NSPoint(x: start.x, y: frameView.bounds.height - start.y)) else { return }
+        if let down = event(.leftMouseDown, start) { view.mouseDown(with: down) }
+        for step in 1...20 {
+            let part = CGFloat(step) / 20
+            if let move = event(.leftMouseDragged, NSPoint(x: start.x + (end.x - start.x) * part, y: start.y + (end.y - start.y) * part)) { view.mouseDragged(with: move) }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        if !hold, let up = event(.leftMouseUp, end) { view.mouseUp(with: up) }
     }
 
     /// Names the view that would receive a click at a point given in top-left window coordinates.
